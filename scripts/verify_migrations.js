@@ -73,9 +73,12 @@ async function verifyMigrations() {
   await checkIndex('users', 'idx_users_is_demo', 'Index on users.is_demo_account');
   await checkColumn('interactions', 'raw_time_expression', 'Preserved raw temporal expression for interactions');
 
+  console.log('\n7️⃣ Checking Migration 007 (Partial Met Date Support)...');
+  await checkColumn('contacts', 'met_date', 'Partial and exact met_date field in contacts');
+
   console.log('\n📊 Migration Smoke Test Summary:');
   if (errors === 0) {
-    console.log('🎉 ALL MIGRATION CHECKS PASSED (001 -> 002 -> 003 -> 004 -> 005 -> 006 Verified)!');
+    console.log('🎉 ALL MIGRATION CHECKS PASSED (001 -> 002 -> 003 -> 004 -> 005 -> 006 -> 007 Verified)!');
     return true;
   } else {
     console.error(`❌ Migration verification encountered ${errors} error(s)!`);

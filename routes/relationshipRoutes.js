@@ -2,11 +2,18 @@ const express = require('express');
 const router = express.Router();
 const { getPool } = require('../db');
 const { requireAuth } = require('../middleware/authMiddleware');
+const { isFirestoreActive } = require('../src/services/dbEngine');
+const firestoreService = require('../src/services/firestore/firestoreService');
 
 // GET /api/v1/relationships - List relationships strictly for authenticated user
 router.get('/', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
+    if (isFirestoreActive()) {
+      const rows = await firestoreService.listRelationships(userId, 500);
+      return res.json(rows);
+    }
+
     const pool = getPool();
     const [rows] = await pool.query(
       `SELECT r.*,
@@ -29,13 +36,17 @@ router.get('/', requireAuth, async (req, res) => {
 router.delete('/:id', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
+    if (isFirestoreActive()) {
+      await firestoreService.deleteRelationship(userId, req.params.id);
+      return res.json({ message: 'Relationship removed successfully' });
+    }
+
     const id = Number(req.params.id);
     if (!id || isNaN(id)) {
       return res.status(400).json({ error: 'Invalid relationship ID' });
     }
 
     const pool = getPool();
-    // Verify relationship belongs to authenticated user's contact
     const [existing] = await pool.query(
       `SELECT r.id FROM relationships r
        JOIN contacts c ON c.id = r.contact_id
@@ -52,7 +63,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
     return res.json({ message: 'Relationship removed successfully' });
   } catch (err) {
     console.error('Delete relationship error:', err);
-    return res.status(500).json({ error: 'Failed to delete relationship' });
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Failed to delete relationship' });
   }
 });
 

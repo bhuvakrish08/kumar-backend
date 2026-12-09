@@ -33,6 +33,7 @@ const authRoutes = require('../routes/authRoutes');
 const contactRoutes = require('../routes/contactRoutes');
 const tellDossierRoutes = require('../routes/tellDossierRoutes');
 const demoRoutes = require('../routes/demoRoutes');
+const askDossierRoutes = require('../routes/askDossierRoutes');
 const { resetDemoData } = require('../scripts/demo_reset');
 const { setupDemoAccount } = require('../scripts/setup_demo_account');
 
@@ -98,6 +99,7 @@ async function runSprint3A1SecurityEval() {
   app.use('/api/v1/contacts', contactRoutes);
   app.use('/api/v1/tell-dossier', tellDossierRoutes);
   app.use('/api/v1/demo', demoRoutes);
+  app.use('/api/v1/ask-dossier', askDossierRoutes);
 
   const server = app.listen(0);
 
@@ -156,6 +158,51 @@ async function runSprint3A1SecurityEval() {
     const loginDemo = await request(server, 'POST', '/api/v1/auth/login', {}, { username: 'dossier_demo', password: demoPass });
     const cookieDemo = parseCookie(loginDemo.cookies, cookieName);
     const headersDemo = { Cookie: `${cookieName}=${cookieDemo}` };
+
+    // =============================================================
+    // PROVISIONING SECURITY TESTS (Section 3 Fail-Closed Enforcement)
+    // =============================================================
+    console.log('🔒 Testing Demo Account Provisioning Security & Fail-Closed Guardrails...');
+
+    // PROV-01: An existing non-demo account with username 'dossier_demo' causes provisioning to fail closed
+    await pool.query("UPDATE users SET is_demo_account = 0 WHERE id = ?", [demoUserId]);
+    const [dossierNonDemoCheck] = await pool.query("SELECT id, password, email, is_demo_account FROM users WHERE id = ?", [demoUserId]);
+    const beforePw = dossierNonDemoCheck[0].password;
+    const beforeEmail = dossierNonDemoCheck[0].email;
+
+    let provBlocked = false;
+    let provErrorMsg = '';
+    try {
+      await setupDemoAccount();
+    } catch (err) {
+      provBlocked = true;
+      provErrorMsg = err.message;
+    }
+
+    const [dossierAfterCheck] = await pool.query("SELECT id, password, email, is_demo_account FROM users WHERE id = ?", [demoUserId]);
+    const flagUntouched = dossierAfterCheck[0].is_demo_account === 0;
+    const pwUntouched = dossierAfterCheck[0].password === beforePw;
+    const emailUntouched = dossierAfterCheck[0].email === beforeEmail;
+
+    record('PROV-01', "Existing Ordinary Account 'dossier_demo' Causes Provisioning to Fail Closed", 'Provisioning Security',
+      provBlocked && provErrorMsg.includes('SECURITY REJECTION') && flagUntouched && pwUntouched && emailUntouched,
+      `Error caught: ${provBlocked}, is_demo_account untouched: ${flagUntouched}, password untouched: ${pwUntouched}`);
+
+    // Restore is_demo_account = 1 for subsequent tests
+    await pool.query("UPDATE users SET is_demo_account = 1 WHERE id = ?", [demoUserId]);
+
+    // PROV-02: Legitimate demo account (is_demo_account = 1) follows approved provisioning flow
+    let provSuccess = false;
+    try {
+      const provId = await setupDemoAccount();
+      provSuccess = provId === demoUserId;
+    } catch (err) {
+      provSuccess = false;
+    }
+    const [demoPostCheck] = await pool.query("SELECT is_demo_account FROM users WHERE id = ?", [demoUserId]);
+    record('PROV-02', "Legitimate Demo Account (is_demo_account=1) Follows Safe Approved Provisioning", 'Provisioning Security',
+      provSuccess && demoPostCheck[0].is_demo_account === 1,
+      `Provisioning returned demo ID: ${demoUserId}, is_demo_account: ${demoPostCheck[0].is_demo_account}`);
 
     // =============================================================
     // TEST 1: Unauthenticated demo reset rejected with 401
@@ -322,10 +369,130 @@ async function runSprint3A1SecurityEval() {
       exactExtracted === '2024-10-15',
       `Extracted explicit date: ${exactExtracted}`);
 
-    console.log('\n🎉 ALL SPRINT 3A.1 SECURITY & DATE REGRESSION TESTS PASSED (14/14 PASS)!\n');
+    // =============================================================
+    // TEST 15: Input 'Met Susan October 15' -> Month/Day Known, Year Unknown
+    // =============================================================
+    const partialDateAnalyze = await request(server, 'POST', '/api/v1/tell-dossier/analyze', headersDemo, {
+      raw_content: "Met Susan October 15 at the coffee shop. She is Product Lead at HealthPlus. Phone is +1 415-555-3456."
+    });
+    const pDateExtracted = partialDateAnalyze.body.extraction?.person?.met_date;
+    const pDateReview = partialDateAnalyze.body.review_items?.how_we_met?.met_date?.value;
+    const extractionPreservedPartial = pDateExtracted === '--10-15' && pDateExtracted !== '2024-10-15' && pDateExtracted !== '2026-10-15';
+    const reviewPreservedPartial = pDateReview === '--10-15';
 
-    // Clean up temporary contact
-    await pool.query("DELETE FROM contacts WHERE id = ?", [createdContactId]);
+    // Commit to database and verify persistence & retrieval:
+    const commitPartialRes = await request(server, 'POST', '/api/v1/tell-dossier/commit', headersDemo, {
+      input_event_id: partialDateAnalyze.body.input_event_id,
+      candidate_fact_id: partialDateAnalyze.body.candidate_fact_id,
+      identity_decision: 'NEW_PERSON',
+      target_person_option: 'new',
+      accepted_items: partialDateAnalyze.body.review_items
+    });
+    const partialContactId = commitPartialRes.body.contact_id;
+
+    // Verify DB columns:
+    const [dbPartialContact] = await pool.query("SELECT met_date, met_context FROM contacts WHERE id = ?", [partialContactId]);
+    const [dbPartialInter] = await pool.query("SELECT occurred_at, raw_time_expression FROM interactions WHERE contact_id = ?", [partialContactId]);
+    const dbMetDateSafe = dbPartialContact[0]?.met_date === '--10-15';
+    const dbOccurredAtNull = dbPartialInter[0]?.occurred_at === null;
+    const dbRawExprSafe = dbPartialInter[0]?.raw_time_expression === 'October 15';
+
+    // Verify Contact Retrieval API:
+    const getContactRes = await request(server, 'GET', `/api/v1/contacts/${partialContactId}`, headersDemo);
+    const apiMetDateSafe = getContactRes.body?.contact?.met_date === '--10-15';
+
+    // Verify Ask Dossier does not invent an exact date:
+    const askRes = await request(server, 'POST', '/api/v1/ask-dossier', headersDemo, {
+      query: "When did I meet Susan?"
+    });
+    const askAnswer = askRes.body?.answer || '';
+    const askDoesNotInventYear = !askAnswer.includes('2024-10-15') && !askAnswer.includes('2026-10-15');
+
+    record('DATE-06', "'Met Susan October 15' Preserves Month/Day with Year Strictly Unknown", 'Temporal Precision',
+      extractionPreservedPartial && reviewPreservedPartial && dbMetDateSafe && dbOccurredAtNull && dbRawExprSafe && apiMetDateSafe && askDoesNotInventYear,
+      `Extracted: ${pDateExtracted}, DB met_date: ${dbPartialContact[0]?.met_date}, occurred_at: ${dbPartialInter[0]?.occurred_at}, raw_expr: ${dbPartialInter[0]?.raw_time_expression}`);
+
+    // =============================================================
+    // TEST 16: Input 'Met Susan October 15, 2025' -> Exact Date Preserved End-to-End
+    // =============================================================
+    const exact2025Analyze = await request(server, 'POST', '/api/v1/tell-dossier/analyze', headersDemo, {
+      raw_content: "Met Susan October 15, 2025 at the Annual Healthcare Expo. Phone is +1 415-555-7890."
+    });
+    const exact2025Extracted = exact2025Analyze.body.extraction?.person?.met_date;
+    const commitExactRes = await request(server, 'POST', '/api/v1/tell-dossier/commit', headersDemo, {
+      input_event_id: exact2025Analyze.body.input_event_id,
+      candidate_fact_id: exact2025Analyze.body.candidate_fact_id,
+      identity_decision: 'NEW_PERSON',
+      target_person_option: 'new',
+      accepted_items: exact2025Analyze.body.review_items
+    });
+    const exactContactId = commitExactRes.body.contact_id;
+    const [dbExactContact] = await pool.query("SELECT met_date FROM contacts WHERE id = ?", [exactContactId]);
+    const [dbExactInter] = await pool.query("SELECT occurred_at FROM interactions WHERE contact_id = ?", [exactContactId]);
+    const exactDatePreserved = exact2025Extracted === '2025-10-15' && dbExactContact[0]?.met_date === '2025-10-15' && dbExactInter[0]?.occurred_at !== null;
+
+    record('DATE-07', "'Met Susan October 15, 2025' Preserves Exact Date End-to-End", 'Temporal Precision',
+      exactDatePreserved,
+      `Extracted: ${exact2025Extracted}, DB met_date: ${dbExactContact[0]?.met_date}, occurred_at: ${dbExactInter[0]?.occurred_at}`);
+
+    // =============================================================
+    // TEST 17: Input 'Met Susan last October' -> Relative Semantics Preserved
+    // =============================================================
+    const lastOctoberAnalyze = await request(server, 'POST', '/api/v1/tell-dossier/analyze', headersDemo, {
+      raw_content: "Met Susan last October at the design conference in Austin."
+    });
+    const lastOctContext = lastOctoberAnalyze.body.extraction?.person?.meeting_context || '';
+    const lastOctRaw = lastOctoberAnalyze.body.extraction?.interaction?.raw_date_expression;
+    const lastOctMetDate = lastOctoberAnalyze.body.extraction?.person?.met_date;
+    const lastOctRelativeSafe = lastOctRaw === 'last October' && lastOctContext.includes('last October');
+
+    record('DATE-08', "'Met Susan last October' Preserves Relative Semantics & Raw Expression", 'Temporal Precision',
+      lastOctRelativeSafe,
+      `Context: "${lastOctContext}", raw_date_expression: "${lastOctRaw}", met_date: "${lastOctMetDate}"`);
+
+    // =============================================================
+    // TEST 18: Valid Leap-Day Input (February 29, 2024) Accepted Correctly
+    // =============================================================
+    const leapDayAnalyze = await request(server, 'POST', '/api/v1/tell-dossier/analyze', headersDemo, {
+      raw_content: "Met Susan on 29 February 2024 at Leap Summit in Tokyo."
+    });
+    const leapDayExtracted = leapDayAnalyze.body.extraction?.person?.met_date;
+    const leapDayAccepted = leapDayExtracted === '2024-02-29';
+
+    record('DATE-09', "Valid Leap-Day Input (February 29, 2024) Accepted Correctly", 'Calendar Validation',
+      leapDayAccepted,
+      `Extracted leap-day date: ${leapDayExtracted}`);
+
+    // =============================================================
+    // TEST 19: Invalid Date (February 30) Retained as Unresolved Input
+    // =============================================================
+    const feb30Analyze = await request(server, 'POST', '/api/v1/tell-dossier/analyze', headersDemo, {
+      raw_content: "Met Susan on February 30 at the hotel lounge in Seattle."
+    });
+    const feb30MetDate = feb30Analyze.body.extraction?.person?.met_date;
+    const feb30InterDate = feb30Analyze.body.extraction?.interaction?.date;
+    const feb30RawExpr = feb30Analyze.body.extraction?.interaction?.raw_date_expression;
+    const feb30Uncertain = (feb30Analyze.body.extraction?.uncertain_dates || []).some(u => u.includes('February 30'));
+    const feb30Rejected = feb30MetDate === null && feb30InterDate === null && (feb30RawExpr === 'February 30' || feb30RawExpr === 'on February 30') && feb30Uncertain;
+
+    record('DATE-10', "Invalid Date (February 30) Retained as Unresolved Input (Never Normalized to March)", 'Calendar Validation',
+      feb30Rejected,
+      `met_date: ${feb30MetDate}, interaction.date: ${feb30InterDate}, raw_expr: "${feb30RawExpr}", uncertain_dates: ${feb30Uncertain}`);
+
+    // =============================================================
+    // TEST 20: Pre-Existing Historical Records Backward Compatibility
+    // =============================================================
+    const [historicalRows] = await pool.query("SELECT id, first_name, met_date FROM contacts WHERE met_date LIKE '2026-%' LIMIT 1");
+    const historicalValid = historicalRows.length > 0 && typeof historicalRows[0].met_date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(historicalRows[0].met_date);
+
+    record('DATE-11', "Existing Pre-Correction Historical Records Remain Fully Compatible", 'Backward Compatibility',
+      historicalValid,
+      `Checked ID ${historicalRows[0]?.id}: met_date = "${historicalRows[0]?.met_date}"`);
+
+    console.log(`\n🎉 ALL SPRINT 3A.1 SECURITY & DATE REGRESSION TESTS PASSED (${testResults.length}/${testResults.length} PASS)!\n`);
+
+    // Clean up temporary contacts
+    await pool.query("DELETE FROM contacts WHERE id IN (?, ?, ?)", [createdContactId, partialContactId, exactContactId]);
     await pool.query("DELETE FROM contacts WHERE id = ?", [kumarPrivateContactId]);
 
     // Generate DEMO_RESET_SAFETY_REPORT.md

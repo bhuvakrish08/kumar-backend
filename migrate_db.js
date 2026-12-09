@@ -549,6 +549,15 @@ async function migrate() {
       console.log('interactions.raw_time_expression already exists.');
     }
 
+    // 16. Migration 007: Support partial dates (--MM-DD) in contacts.met_date
+    const [metDateCol] = await pool.query("SHOW COLUMNS FROM contacts LIKE 'met_date'");
+    if (metDateCol.length > 0 && !metDateCol[0].Type.toLowerCase().startsWith('varchar')) {
+      await pool.query("ALTER TABLE contacts MODIFY COLUMN met_date VARCHAR(50) DEFAULT NULL");
+      console.log('Modified contacts.met_date to VARCHAR(50) to support exact and partial (--MM-DD) dates.');
+    } else {
+      console.log('contacts.met_date already supports VARCHAR(50).');
+    }
+
   } catch (e) {
     console.error('Error executing Migration 004/005/006:', e.message);
   }

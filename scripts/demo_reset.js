@@ -1,31 +1,29 @@
 /**
- * Dedicated Synthetic Demo Dataset Seed & Safe Reset Script (Sprint 3A.1)
- * 
+ * Dedicated Synthetic Demo Dataset Seed & Safe Reset Script (Sprint 3A.1 + Firebase Cloud Run)
+ *
  * Strict safety rules:
  * - Resets ONLY explicitly flagged demo accounts (is_demo_account = TRUE)
  * - NEVER touches or modifies Kumar's real account or any other account
  * - NEVER updates, changes, or resets any user password
- * - Transaction-safe: runs atomic beginTransaction / rollback on failure
- * - Fast, repeatable, and idempotent
+ * - Transaction-safe in both Cloud Firestore and MySQL
  */
 
 require('dotenv').config();
-const { getPool } = require('../db');
+const { isFirestoreActive } = require('../src/services/dbEngine');
+const { resetDemoDataFirestore } = require('../src/services/firestore/firestoreTellService');
 
-/**
- * Resets synthetic demo data for a verified demo user account.
- * 
- * @param {number|null} targetUserId - The ID of the authenticated user requesting reset.
- * @param {object} options - Optional parameters like correlationId.
- */
 async function resetDemoData(targetUserId = null, options = {}) {
+  if (isFirestoreActive()) {
+    return resetDemoDataFirestore(targetUserId);
+  }
+
+  const { getPool } = require('../db');
   const pool = getPool();
   const correlationId = options.correlationId || `reset_${Date.now()}`;
   const timestamp = new Date().toISOString();
 
   console.log(`[Demo Reset] [${correlationId}] 🔄 Initializing Synthetic Demo Dataset Reset at ${timestamp}...`);
 
-  // 1. Identify and verify demo user
   let demoUserId = targetUserId;
   if (!demoUserId) {
     const [demoRows] = await pool.query(
@@ -34,15 +32,14 @@ async function resetDemoData(targetUserId = null, options = {}) {
     if (demoRows.length > 0) {
       demoUserId = demoRows[0].id;
     } else {
-      const err = new Error("No verified demo account found. Please run scripts/setup_demo_account.js first.");
+      const err = new Error('No verified demo account found. Please run scripts/setup_demo_account.js first.');
       console.error(`[Demo Reset] [${correlationId}] ❌ Failed: ${err.message}`);
       throw err;
     }
   }
 
-  // 2. Strict Server-Side Verification: User MUST have is_demo_account = 1
   const [userCheck] = await pool.query(
-    "SELECT id, username, is_demo_account FROM users WHERE id = ?",
+    'SELECT id, username, is_demo_account FROM users WHERE id = ?',
     [demoUserId]
   );
 
@@ -61,7 +58,6 @@ async function resetDemoData(targetUserId = null, options = {}) {
 
   console.log(`[Demo Reset] [${correlationId}] 🔒 Verified demo account '${user.username}' (ID: ${demoUserId}, is_demo_account: 1).`);
 
-  // 3. Acquire connection from pool for Transaction Safety
   const conn = await pool.getConnection();
 
   try {
@@ -69,14 +65,12 @@ async function resetDemoData(targetUserId = null, options = {}) {
 
     console.log(`[Demo Reset] [${correlationId}] 🧹 Cleaning previous demo records for owner_user_id = ${demoUserId}...`);
 
-    // Clean demo-scoped data (Strictly WHERE owner_user_id = demoUserId)
     await conn.query('DELETE FROM fact_provenance WHERE owner_user_id = ?', [demoUserId]);
     await conn.query('DELETE FROM contact_history WHERE owner_user_id = ?', [demoUserId]);
     await conn.query('DELETE FROM commitments WHERE owner_user_id = ?', [demoUserId]);
     await conn.query('DELETE FROM candidate_facts WHERE owner_user_id = ?', [demoUserId]);
     await conn.query('DELETE FROM input_events WHERE owner_user_id = ?', [demoUserId]);
 
-    // Clean contact sub-tables scoped strictly to contacts owned by demoUserId
     await conn.query('DELETE FROM interactions WHERE contact_id IN (SELECT id FROM contacts WHERE owner_user_id = ?)', [demoUserId]);
     await conn.query('DELETE FROM relationships WHERE contact_id IN (SELECT id FROM contacts WHERE owner_user_id = ?)', [demoUserId]);
     await conn.query('DELETE FROM contact_phones WHERE contact_id IN (SELECT id FROM contacts WHERE owner_user_id = ?)', [demoUserId]);
@@ -84,13 +78,10 @@ async function resetDemoData(targetUserId = null, options = {}) {
     await conn.query('DELETE FROM contact_addresses WHERE contact_id IN (SELECT id FROM contacts WHERE owner_user_id = ?)', [demoUserId]);
     await conn.query('DELETE FROM contact_sources WHERE contact_id IN (SELECT id FROM contacts WHERE owner_user_id = ?)', [demoUserId]);
 
-    // Delete contacts owned by demoUserId
     await conn.query('DELETE FROM contacts WHERE owner_user_id = ?', [demoUserId]);
 
-    // 4. Seed Synthetic Contacts for the 6 Investor Demo Scenarios
     console.log(`[Demo Reset] [${correlationId}] 🌱 Reseeding 6 synthetic demo contacts...`);
 
-    // Contact 1: Robert "Bob" Smith (Scenario 2: Duplicate Prevention)
     const [bobRes] = await conn.query(
       `INSERT INTO contacts (
         owner_user_id, created_by, first_name, nickname, last_name,
@@ -104,7 +95,6 @@ async function resetDemoData(targetUserId = null, options = {}) {
     );
     const bobId = bobRes.insertId;
 
-    // Contact 2: Michael Scott (Scenario 3: Ambiguous Michael #1)
     const [msRes] = await conn.query(
       `INSERT INTO contacts (
         owner_user_id, created_by, first_name, last_name,
@@ -117,7 +107,6 @@ async function resetDemoData(targetUserId = null, options = {}) {
     );
     const michaelScottId = msRes.insertId;
 
-    // Contact 3: Michael Chang (Scenario 3: Ambiguous Michael #2)
     const [mcRes] = await conn.query(
       `INSERT INTO contacts (
         owner_user_id, created_by, first_name, last_name,
@@ -131,7 +120,6 @@ async function resetDemoData(targetUserId = null, options = {}) {
     );
     const michaelChangId = mcRes.insertId;
 
-    // Contact 4: John Doe (Scenario 4: Temporal Employer Change - currently at IBM)
     const [johnRes] = await conn.query(
       `INSERT INTO contacts (
         owner_user_id, created_by, first_name, last_name,
@@ -144,7 +132,6 @@ async function resetDemoData(targetUserId = null, options = {}) {
     );
     const johnId = johnRes.insertId;
 
-    // Contact 5: Marcus Vance (Scenario 5: Associative Retrieval)
     const [marcusRes] = await conn.query(
       `INSERT INTO contacts (
         owner_user_id, created_by, first_name, last_name,
@@ -160,7 +147,6 @@ async function resetDemoData(targetUserId = null, options = {}) {
     );
     const marcusId = marcusRes.insertId;
 
-    // Contact 6: Elena Rostova (Scenario 6: Multi-channel Contact Act)
     const [elenaRes] = await conn.query(
       `INSERT INTO contacts (
         owner_user_id, created_by, first_name, last_name,
@@ -173,7 +159,6 @@ async function resetDemoData(targetUserId = null, options = {}) {
     );
     const elenaId = elenaRes.insertId;
 
-    // 5. Seed Open Commitments for Demo Dashboard
     const nextWeek = new Date();
     nextWeek.setDate(nextWeek.getDate() + 7);
     const nextWeekStr = nextWeek.toISOString().split('T')[0];
@@ -196,32 +181,18 @@ async function resetDemoData(targetUserId = null, options = {}) {
       ]
     );
 
-    // Commit Transaction
     await conn.commit();
 
     console.log(`[Demo Reset] [${correlationId}] ✅ Transaction committed successfully.`);
-    console.log(`[Demo Reset] [${correlationId}]    - User: '${user.username}' (ID: ${demoUserId})`);
-    console.log(`[Demo Reset] [${correlationId}]    - Contacts seeded: 6 (Bob Smith, Michael Scott, Michael Chang, John Doe, Marcus Vance, Elena Rostova)`);
-    console.log(`[Demo Reset] [${correlationId}]    - Commitments seeded: 3`);
-    console.log(`[Demo Reset] [${correlationId}]    - User password: UNMODIFIED (strictly preserved)`);
-
     return {
       success: true,
       demoUserId,
       demoUsername: user.username,
       contacts_count: 6,
       commitments_count: 3,
-      contacts: {
-        bobId,
-        michaelScottId,
-        michaelChangId,
-        johnId,
-        marcusId,
-        elenaId
-      }
+      contacts: { bobId, michaelScottId, michaelChangId, johnId, marcusId, elenaId }
     };
   } catch (err) {
-    // Rollback on any failure
     await conn.rollback();
     console.error(`[Demo Reset] [${correlationId}] ❌ Transaction rolled back due to error:`, err.message);
     throw err;
@@ -232,7 +203,7 @@ async function resetDemoData(targetUserId = null, options = {}) {
 
 if (require.main === module) {
   resetDemoData()
-    .then((res) => {
+    .then(() => {
       console.log('🎉 Demo reset complete!');
       process.exit(0);
     })

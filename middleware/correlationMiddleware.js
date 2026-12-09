@@ -1,6 +1,7 @@
 /**
- * Correlation ID & Observability Middleware (Sprint 3A)
- * Tracks request correlation IDs across the application lifecycle.
+ * Correlation ID & Structured Observability Middleware
+ * Emits Google Cloud Logging-compatible structured JSON entries in production
+ * while maintaining concise readable logs locally.
  */
 
 const crypto = require('crypto');
@@ -17,8 +18,21 @@ function correlationMiddleware(req, res, next) {
   const startTime = Date.now();
   res.on('finish', () => {
     const elapsed = Date.now() - startTime;
-    // Log route, status, timing, correlationId
-    if (process.env.NODE_ENV !== 'test' || elapsed > 500) {
+    const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.K_SERVICE);
+
+    if (isProd) {
+      const severity = res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARNING' : 'INFO';
+      console.log(JSON.stringify({
+        severity,
+        correlationId,
+        method: req.method,
+        path: req.originalUrl || req.url,
+        status: res.statusCode,
+        latencyMs: elapsed,
+        userId: req.user?.id || null,
+        timestamp: new Date().toISOString()
+      }));
+    } else if (process.env.NODE_ENV !== 'test' || elapsed > 500) {
       console.log(`[HTTP] [${correlationId}] ${req.method} ${req.originalUrl || req.url} -> ${res.statusCode} (${elapsed}ms)`);
     }
   });

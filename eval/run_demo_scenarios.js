@@ -10,7 +10,11 @@
  * 6. Scenario 6: Act (Call, Text, WhatsApp, Email communication handoffs)
  */
 
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 require('dotenv').config();
+process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-session-secret-key-1234567890';
+process.env.AI_PROVIDER = 'rule-engine';
 const http = require('http');
 const express = require('express');
 const cookieParser = require('cookie-parser');

@@ -4,8 +4,9 @@ const { getPool } = require('../db');
 const { requireAuth } = require('../middleware/authMiddleware');
 const { buildNarrative } = require('../lib/narrative');
 const { contactValues, sourceNames, replaceSources } = require('../lib/save-contact');
+const { isFirestoreActive } = require('../src/services/dbEngine');
+const firestoreService = require('../src/services/firestore/firestoreService');
 
-// Helper to get sources for a contact strictly belonging to this user
 async function getContactSources(pool, contactId, userId) {
   const [rows] = await pool.query(
     `SELECT s.id, s.name FROM sources s
@@ -23,8 +24,15 @@ router.get('/', requireAuth, async (req, res) => {
     const userId = req.user.id;
     const q = (req.query.q || '').trim();
     const sourceFilter = (req.query.source || '').trim();
-    const pool = getPool();
+    const limit = req.query.limit ? Math.min(Number(req.query.limit) || 500, 500) : 500;
+    const startAfter = req.query.cursor || null;
 
+    if (isFirestoreActive()) {
+      const rows = await firestoreService.listContacts(userId, { q, sourceFilter, limit, startAfter });
+      return res.json(rows);
+    }
+
+    const pool = getPool();
     let query = `
       SELECT c.*,
         GROUP_CONCAT(DISTINCT s.name ORDER BY s.name SEPARATOR ', ') AS source_names,
@@ -56,7 +64,8 @@ router.get('/', requireAuth, async (req, res) => {
     }
 
     query += ` WHERE ` + whereClauses.join(' AND ');
-    query += ` GROUP BY c.id ORDER BY c.last_name, c.first_name LIMIT 500`;
+    query += ` GROUP BY c.id ORDER BY c.last_name, c.first_name LIMIT ?`;
+    params.push(limit);
 
     const [rows] = await pool.query(query, params);
     return res.json(rows);
@@ -70,13 +79,19 @@ router.get('/', requireAuth, async (req, res) => {
 router.get('/:id', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
+
+    if (isFirestoreActive()) {
+      const details = await firestoreService.getContactDetails(userId, req.params.id);
+      if (!details) return res.status(404).json({ error: 'Contact not found' });
+      return res.json(details);
+    }
+
     const id = Number(req.params.id);
     if (!id || isNaN(id)) {
       return res.status(400).json({ error: 'Invalid contact ID' });
     }
 
     const pool = getPool();
-    // Strictly filter by ID AND owner_user_id to prevent IDOR
     const [rows] = await pool.query(
       'SELECT * FROM contacts WHERE id = ? AND owner_user_id = ? LIMIT 1',
       [id, userId]
@@ -114,8 +129,6 @@ router.get('/:id', requireAuth, async (req, res) => {
     ]);
 
     const introduced_by_contact = introducerRows.length > 0 ? introducerRows[0] : null;
-
-    // Narrative Summary Engine: uses contact details, how they know each other, SOURCE tags, relationships, interactions
     const narrative = contact.narrative_override?.trim() || buildNarrative(contact, sources, relationships, interactions);
 
     return res.json({
@@ -135,16 +148,32 @@ router.get('/:id', requireAuth, async (req, res) => {
 // POST /api/v1/contacts - Create Contact (Strictly user-scoped)
 router.post('/', requireAuth, async (req, res) => {
   const userId = req.user.id;
+
+  if (isFirestoreActive()) {
+    try {
+      const data = contactValues(req.body);
+      const names = sourceNames(req.body);
+      const createdContact = await firestoreService.createContact(userId, data, names);
+      return res.status(201).json({
+        id: createdContact.id,
+        contact: createdContact,
+        message: 'Contact created successfully'
+      });
+    } catch (err) {
+      console.error('Create contact error:', err);
+      return res.status(400).json({ error: err.message || 'Failed to create contact' });
+    }
+  }
+
   const pool = getPool();
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
     const data = contactValues(req.body);
-    data.owner_user_id = userId; // Derived strictly from authenticated session
+    data.owner_user_id = userId;
     data.created_by = userId;
     data.updated_by = userId;
 
-    // If introduced_by_contact_id is set, verify that it belongs to this user
     if (data.introduced_by_contact_id) {
       const [introRows] = await conn.query(
         'SELECT id, first_name, last_name FROM contacts WHERE id = ? AND owner_user_id = ? LIMIT 1',
@@ -165,8 +194,11 @@ router.post('/', requireAuth, async (req, res) => {
       await replaceSources(conn, contactId, names, userId);
     }
 
+    const [createdRows] = await conn.query('SELECT * FROM contacts WHERE id = ? AND owner_user_id = ?', [contactId, userId]);
+    const createdContact = createdRows[0] || null;
+
     await conn.commit();
-    return res.status(201).json({ id: contactId, message: 'Contact created successfully' });
+    return res.status(201).json({ id: contactId, contact: createdContact, message: 'Contact created successfully' });
   } catch (err) {
     await conn.rollback();
     console.error('Create contact error:', err);
@@ -179,6 +211,19 @@ router.post('/', requireAuth, async (req, res) => {
 // PUT /api/v1/contacts/:id - Update Contact (IDOR Protected)
 router.put('/:id', requireAuth, async (req, res) => {
   const userId = req.user.id;
+
+  if (isFirestoreActive()) {
+    try {
+      const data = contactValues(req.body);
+      const names = sourceNames(req.body);
+      const updated = await firestoreService.updateContact(userId, req.params.id, data, names);
+      return res.json({ id: updated.id, contact: updated, message: 'Contact updated successfully' });
+    } catch (err) {
+      console.error('Update contact error:', err);
+      return res.status(err.statusCode || 400).json({ error: err.message || 'Failed to update contact' });
+    }
+  }
+
   const id = Number(req.params.id);
   if (!id || isNaN(id)) {
     return res.status(400).json({ error: 'Invalid contact ID' });
@@ -189,7 +234,6 @@ router.put('/:id', requireAuth, async (req, res) => {
   try {
     await conn.beginTransaction();
 
-    // Verify contact belongs to authenticated user
     const [existing] = await conn.query(
       'SELECT id FROM contacts WHERE id = ? AND owner_user_id = ? LIMIT 1',
       [id, userId]
@@ -200,13 +244,12 @@ router.put('/:id', requireAuth, async (req, res) => {
     }
 
     const data = contactValues(req.body);
-    data.owner_user_id = userId; // Always derived from authenticated session
+    data.owner_user_id = userId;
     data.updated_by = userId;
 
-    // Verify introduced_by_contact_id if provided
     if (data.introduced_by_contact_id) {
       if (data.introduced_by_contact_id === id) {
-        data.introduced_by_contact_id = null; // Cannot introduce oneself
+        data.introduced_by_contact_id = null;
       } else {
         const [introRows] = await conn.query(
           'SELECT id, first_name, last_name FROM contacts WHERE id = ? AND owner_user_id = ? LIMIT 1',
@@ -240,6 +283,12 @@ router.put('/:id', requireAuth, async (req, res) => {
 router.delete('/:id', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
+
+    if (isFirestoreActive()) {
+      await firestoreService.deleteContact(userId, req.params.id);
+      return res.json({ message: 'Contact deleted successfully' });
+    }
+
     const id = Number(req.params.id);
     if (!id || isNaN(id)) return res.status(400).json({ error: 'Invalid contact ID' });
 
@@ -253,7 +302,7 @@ router.delete('/:id', requireAuth, async (req, res) => {
     return res.json({ message: 'Contact deleted successfully' });
   } catch (err) {
     console.error('Delete contact error:', err);
-    return res.status(500).json({ error: 'Failed to delete contact' });
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Failed to delete contact' });
   }
 });
 
@@ -261,15 +310,26 @@ router.delete('/:id', requireAuth, async (req, res) => {
 router.post('/:id/interactions', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
-    const contactId = Number(req.params.id);
     const { interaction_type, occurred_at, subject, details, follow_up_date, follow_up_status } = req.body;
 
+    if (isFirestoreActive()) {
+      const created = await firestoreService.addInteraction(userId, req.params.id, {
+        interaction_type,
+        occurred_at,
+        subject,
+        details,
+        follow_up_date,
+        follow_up_status
+      });
+      return res.status(201).json({ id: created.id, message: 'Interaction added successfully' });
+    }
+
+    const contactId = Number(req.params.id);
     if (!contactId || isNaN(contactId)) {
       return res.status(400).json({ error: 'Invalid contact ID' });
     }
 
     const pool = getPool();
-    // Verify contact belongs to user
     const [contacts] = await pool.query(
       'SELECT id FROM contacts WHERE id = ? AND owner_user_id = ? LIMIT 1',
       [contactId, userId]
@@ -309,7 +369,7 @@ router.post('/:id/interactions', requireAuth, async (req, res) => {
     return res.status(201).json({ id: result.insertId, message: 'Interaction added successfully' });
   } catch (err) {
     console.error('Add interaction error:', err);
-    return res.status(500).json({ error: 'Failed to add interaction' });
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Failed to add interaction' });
   }
 });
 
@@ -317,18 +377,28 @@ router.post('/:id/interactions', requireAuth, async (req, res) => {
 router.post('/:id/relationships', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
-    const contactId = Number(req.params.id);
     const { relationship_type, related_name, related_contact_id, notes } = req.body;
 
-    if (!contactId || isNaN(contactId)) {
-      return res.status(400).json({ error: 'Invalid contact ID' });
-    }
     if (!relationship_type || (!related_name && !related_contact_id)) {
       return res.status(400).json({ error: 'Relationship type and person name are required' });
     }
 
+    if (isFirestoreActive()) {
+      const created = await firestoreService.addRelationship(userId, req.params.id, {
+        relationship_type,
+        related_name,
+        related_contact_id,
+        notes
+      });
+      return res.status(201).json({ id: created.id, message: 'Relationship added successfully' });
+    }
+
+    const contactId = Number(req.params.id);
+    if (!contactId || isNaN(contactId)) {
+      return res.status(400).json({ error: 'Invalid contact ID' });
+    }
+
     const pool = getPool();
-    // 1. Verify target contact belongs to authenticated user
     const [contacts] = await pool.query(
       'SELECT id FROM contacts WHERE id = ? AND owner_user_id = ? LIMIT 1',
       [contactId, userId]
@@ -340,7 +410,6 @@ router.post('/:id/relationships', requireAuth, async (req, res) => {
     let linkedContactId = null;
     let finalRelatedName = related_name?.trim() || '';
 
-    // 2. If connecting to an existing contact, VERIFY that it belongs to the SAME USER
     if (related_contact_id && Number(related_contact_id)) {
       const relId = Number(related_contact_id);
       if (relId === contactId) {
@@ -381,7 +450,7 @@ router.post('/:id/relationships', requireAuth, async (req, res) => {
     return res.status(201).json({ id: result.insertId, message: 'Relationship added successfully' });
   } catch (err) {
     console.error('Add relationship error:', err);
-    return res.status(500).json({ error: 'Failed to add relationship' });
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Failed to add relationship' });
   }
 });
 

@@ -11,11 +11,20 @@ const {
   retrieveTopicContext,
   retrieveGeneralSearch
 } = require('../lib/askRetrievalServices');
+const { isFirestoreActive } = require('../src/services/dbEngine');
+const { listContacts } = require('../src/services/firestore/firestoreService');
+const {
+  retrieveContactDetailsFirestore,
+  retrieveCommitmentsFirestore,
+  retrieveRelationshipsFirestore,
+  retrieveOrganizationContextFirestore,
+  retrieveTopicContextFirestore,
+  retrieveGeneralSearchFirestore
+} = require('../src/services/firestore/firestoreAskService');
 
 /**
  * POST /api/v1/ask-dossier
  * Generalized natural language search engine using AskIntent and modular retrieval services.
- * NO route-level hardcoded literal branches (IBM, whisky, pricing are evaluation fixtures, not architecture).
  */
 router.post('/', requireAuth, async (req, res) => {
   try {
@@ -27,54 +36,84 @@ router.post('/', requireAuth, async (req, res) => {
     }
 
     const q = query.trim();
-    const pool = getPool();
+    const useFirestore = isFirestoreActive();
 
-    // 1. Fetch user contacts for interpretation context (strictly owner-scoped)
-    const [contactRows] = await pool.query(
-      `SELECT id, first_name, last_name, nickname, company_name
-       FROM contacts
-       WHERE owner_user_id = ?`,
-      [userId]
-    );
+    let contactRows = [];
+    let pool = null;
 
-    // 2. Structured Natural Language Query Interpretation -> normalized AskIntent
-    const askIntent = interpretAskQuery(q, contactRows);
-
-    let retrievalResult = null;
-
-    // 3. Dispatch to modular retrieval service based on AskIntent
-    switch (askIntent.intent) {
-      case 'CONTACT_DETAIL':
-        retrievalResult = await retrieveContactDetails(pool, userId, askIntent, q);
-        break;
-
-      case 'COMMITMENT_SEARCH':
-        retrievalResult = await retrieveCommitments(pool, userId, askIntent, q);
-        break;
-
-      case 'RELATIONSHIP_LOOKUP':
-        retrievalResult = await retrieveRelationships(pool, userId, askIntent, q);
-        break;
-
-      case 'ORGANIZATION_LOOKUP':
-        retrievalResult = await retrieveOrganizationContext(pool, userId, askIntent, q);
-        break;
-
-      case 'TOPIC_SEARCH':
-        retrievalResult = await retrieveTopicContext(pool, userId, askIntent, q);
-        break;
-
-      case 'GENERAL_PERSON_SEARCH':
-      default:
-        retrievalResult = await retrieveGeneralSearch(pool, userId, askIntent, q);
-        break;
+    if (useFirestore) {
+      contactRows = await listContacts(userId);
+    } else {
+      pool = getPool();
+      const [rows] = await pool.query(
+        `SELECT id, first_name, last_name, nickname, company_name
+         FROM contacts
+         WHERE owner_user_id = ?`,
+        [userId]
+      );
+      contactRows = rows;
     }
 
-    // Fallback to general search if specialized intent yielded no answer
-    if (!retrievalResult || !retrievalResult.answer || (retrievalResult.primary_contact === null && (!retrievalResult.commitments || retrievalResult.commitments.length === 0))) {
-      const fallbackResult = await retrieveGeneralSearch(pool, userId, askIntent, q);
-      if (fallbackResult && fallbackResult.primary_contact) {
-        retrievalResult = fallbackResult;
+    const askIntent = interpretAskQuery(q, contactRows);
+    let retrievalResult = null;
+
+    if (useFirestore) {
+      switch (askIntent.intent) {
+        case 'CONTACT_DETAIL':
+          retrievalResult = await retrieveContactDetailsFirestore(userId, askIntent, q);
+          break;
+        case 'COMMITMENT_SEARCH':
+          retrievalResult = await retrieveCommitmentsFirestore(userId, askIntent, q);
+          break;
+        case 'RELATIONSHIP_LOOKUP':
+          retrievalResult = await retrieveRelationshipsFirestore(userId, askIntent, q);
+          break;
+        case 'ORGANIZATION_LOOKUP':
+          retrievalResult = await retrieveOrganizationContextFirestore(userId, askIntent, q);
+          break;
+        case 'TOPIC_SEARCH':
+          retrievalResult = await retrieveTopicContextFirestore(userId, askIntent, q);
+          break;
+        case 'GENERAL_PERSON_SEARCH':
+        default:
+          retrievalResult = await retrieveGeneralSearchFirestore(userId, askIntent, q);
+          break;
+      }
+
+      if (!retrievalResult || !retrievalResult.answer || (retrievalResult.primary_contact === null && (!retrievalResult.commitments || retrievalResult.commitments.length === 0))) {
+        const fallbackResult = await retrieveGeneralSearchFirestore(userId, askIntent, q);
+        if (fallbackResult && fallbackResult.primary_contact) {
+          retrievalResult = fallbackResult;
+        }
+      }
+    } else {
+      switch (askIntent.intent) {
+        case 'CONTACT_DETAIL':
+          retrievalResult = await retrieveContactDetails(pool, userId, askIntent, q);
+          break;
+        case 'COMMITMENT_SEARCH':
+          retrievalResult = await retrieveCommitments(pool, userId, askIntent, q);
+          break;
+        case 'RELATIONSHIP_LOOKUP':
+          retrievalResult = await retrieveRelationships(pool, userId, askIntent, q);
+          break;
+        case 'ORGANIZATION_LOOKUP':
+          retrievalResult = await retrieveOrganizationContext(pool, userId, askIntent, q);
+          break;
+        case 'TOPIC_SEARCH':
+          retrievalResult = await retrieveTopicContext(pool, userId, askIntent, q);
+          break;
+        case 'GENERAL_PERSON_SEARCH':
+        default:
+          retrievalResult = await retrieveGeneralSearch(pool, userId, askIntent, q);
+          break;
+      }
+
+      if (!retrievalResult || !retrievalResult.answer || (retrievalResult.primary_contact === null && (!retrievalResult.commitments || retrievalResult.commitments.length === 0))) {
+        const fallbackResult = await retrieveGeneralSearch(pool, userId, askIntent, q);
+        if (fallbackResult && fallbackResult.primary_contact) {
+          retrievalResult = fallbackResult;
+        }
       }
     }
 
@@ -99,7 +138,6 @@ router.post('/', requireAuth, async (req, res) => {
       clarification_choices: finalResult.clarification_choices || [],
       interpretation: askIntent
     });
-
   } catch (err) {
     console.error('Error executing Ask Dossier query:', err);
     return res.status(500).json({ error: 'Failed to answer Dossier query' });

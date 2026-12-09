@@ -7,6 +7,9 @@ const { resolveIdentity } = require('../lib/identityResolution');
 const { analyzeTemporalTransitions, saveContactHistoryTransitions } = require('../lib/temporalReconciliation');
 const { PARSER_VERSION } = require('../lib/intelligence');
 const { buildNarrative } = require('../lib/narrative');
+const { isFirestoreActive } = require('../src/services/dbEngine');
+const { listContacts } = require('../src/services/firestore/firestoreService');
+const firestoreTellService = require('../src/services/firestore/firestoreTellService');
 
 /**
  * POST /api/v1/tell-dossier/analyze
@@ -42,15 +45,26 @@ router.post('/analyze', requireAuth, async (req, res) => {
 
     sendProgress('INITIALIZING', 12, 'Input captured & analysis initialized');
 
-    const pool = getPool();
+    const useFirestore = isFirestoreActive();
+    const pool = useFirestore ? null : getPool();
 
     // 1. Create Input Event
-    const [eventRes] = await pool.query(
-      `INSERT INTO input_events (owner_user_id, input_type, raw_content, capture_time, event_time_hint, processing_status, parser_version)
-       VALUES (?, 'text', ?, NOW(), ?, 'PROCESSING', ?)`,
-      [userId, raw_content.trim(), event_time_hint || null, PARSER_VERSION]
-    );
-    const inputEventId = eventRes.insertId;
+    let inputEventId;
+    if (useFirestore) {
+      const ev = await firestoreTellService.createInputEvent(userId, {
+        raw_content: raw_content.trim(),
+        event_time_hint: event_time_hint || null,
+        parser_version: PARSER_VERSION
+      });
+      inputEventId = ev.id;
+    } else {
+      const [eventRes] = await pool.query(
+        `INSERT INTO input_events (owner_user_id, input_type, raw_content, capture_time, event_time_hint, processing_status, parser_version)
+         VALUES (?, 'text', ?, NOW(), ?, 'PROCESSING', ?)`,
+        [userId, raw_content.trim(), event_time_hint || null, PARSER_VERSION]
+      );
+      inputEventId = eventRes.insertId;
+    }
 
     sendProgress('AI_EXTRACTING', 28, 'Polishing memory & analyzing facts...');
 
@@ -66,11 +80,17 @@ router.post('/analyze', requireAuth, async (req, res) => {
 
     // 3. Fetch User's existing contacts for identity resolution
     sendProgress('FETCHING_CONTACTS', 72, 'Scanning existing contacts...');
-    const [existingContacts] = await pool.query(
-      `SELECT id, first_name, middle_name, last_name, nickname, company_name, job_title, primary_email, primary_phone, mobile_phone, introduced_by_name, how_we_met_notes
-       FROM contacts WHERE owner_user_id = ?`,
-      [userId]
-    );
+    let existingContacts = [];
+    if (useFirestore) {
+      existingContacts = await listContacts(userId);
+    } else {
+      const [rows] = await pool.query(
+        `SELECT id, first_name, middle_name, last_name, nickname, company_name, job_title, primary_email, primary_phone, mobile_phone, introduced_by_name, how_we_met_notes
+         FROM contacts WHERE owner_user_id = ?`,
+        [userId]
+      );
+      existingContacts = rows;
+    }
 
     // 4. Analyze Temporal Transitions (e.g. "John left IBM and joined Amazon")
     sendProgress('TEMPORAL_ANALYSIS', 80, 'Analyzing temporal career transitions...');
@@ -87,28 +107,40 @@ router.post('/analyze', requireAuth, async (req, res) => {
     const confidenceScore = identityRes.decision === 'MATCH' ? 0.95 : identityRes.decision === 'PROBABLE_MATCH' ? 0.75 : 0.50;
     const conflictState = identityRes.decision === 'CONFLICT' ? 'CONFLICT' : identityRes.decision === 'AMBIGUOUS' ? 'AMBIGUOUS' : 'NONE';
 
-    const [factRes] = await pool.query(
-      `INSERT INTO candidate_facts (owner_user_id, input_event_id, candidate_type, structured_payload, confidence, status, conflict_state)
-       VALUES (?, ?, 'tell_dossier_extraction', ?, ?, 'PENDING', ?)`,
-      [userId, inputEventId, JSON.stringify(extraction), confidenceScore, conflictState]
-    );
-    const candidateFactId = factRes.insertId;
+    let candidateFactId;
+    if (useFirestore) {
+      candidateFactId = await firestoreTellService.createCandidateFactAndCompleteAnalysis(userId, inputEventId, {
+        extraction,
+        confidenceScore,
+        conflictState
+      });
+    } else {
+      const [factRes] = await pool.query(
+        `INSERT INTO candidate_facts (owner_user_id, input_event_id, candidate_type, structured_payload, confidence, status, conflict_state)
+         VALUES (?, ?, 'tell_dossier_extraction', ?, ?, 'PENDING', ?)`,
+        [userId, inputEventId, JSON.stringify(extraction), confidenceScore, conflictState]
+      );
+      candidateFactId = factRes.insertId;
 
-    // Update Input Event processing status and polished_content
-    await pool.query(
-      `UPDATE input_events SET processing_status = 'ANALYZED', polished_content = ? WHERE id = ? AND owner_user_id = ?`,
-      [extraction.polishedMemory || null, inputEventId, userId]
-    );
+      await pool.query(
+        `UPDATE input_events SET processing_status = 'ANALYZED', polished_content = ? WHERE id = ? AND owner_user_id = ?`,
+        [extraction.polishedMemory || null, inputEventId, userId]
+      );
+    }
 
     // 7. Build structured review items
     let matchedContact = null;
     if (identityRes.matchedContactId) {
-      const [matchedRows] = await pool.query(
-        `SELECT id, first_name, middle_name, last_name, nickname, company_name, job_title, primary_email, primary_phone, mobile_phone
-         FROM contacts WHERE id = ? AND owner_user_id = ?`,
-        [identityRes.matchedContactId, userId]
-      );
-      if (matchedRows.length > 0) matchedContact = matchedRows[0];
+      if (useFirestore) {
+        matchedContact = await firestoreTellService.getContactForUser(userId, identityRes.matchedContactId);
+      } else {
+        const [matchedRows] = await pool.query(
+          `SELECT id, first_name, middle_name, last_name, nickname, company_name, job_title, primary_email, primary_phone, mobile_phone
+           FROM contacts WHERE id = ? AND owner_user_id = ?`,
+          [identityRes.matchedContactId, userId]
+        );
+        if (matchedRows.length > 0) matchedContact = matchedRows[0];
+      }
     }
 
     const personRole = extraction.person.title || extraction.person.professional_role || '';
@@ -307,15 +339,38 @@ function validateAcceptedItems(acceptedItems) {
  * - Single atomic MySQL transaction with complete rollback on error
  */
 router.post('/commit', requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const { input_event_id, candidate_fact_id, identity_decision, target_person_option, target_contact_id, accepted_items, polished_memory } = req.body;
+
+  if (!input_event_id) {
+    return res.status(400).json({ error: 'input_event_id is required' });
+  }
+
+  const validationRes = validateAcceptedItems(accepted_items);
+  if (!validationRes.valid) {
+    return res.status(400).json({ error: validationRes.error });
+  }
+
+  if (isFirestoreActive()) {
+    try {
+      const result = await firestoreTellService.commitTellDossierFirestore(userId, {
+        input_event_id,
+        candidate_fact_id,
+        identity_decision,
+        target_person_option,
+        target_contact_id,
+        accepted_items,
+        polished_memory
+      });
+      return res.json(result);
+    } catch (err) {
+      console.error('Error committing Tell Dossier data (Firestore):', err);
+      return res.status(err.statusCode || 500).json({ error: err.message || 'Failed to commit Dossier data' });
+    }
+  }
+
   const connection = await getPool().getConnection();
   try {
-    const userId = req.user.id;
-    const { input_event_id, candidate_fact_id, identity_decision, target_person_option, target_contact_id, accepted_items, polished_memory } = req.body;
-
-    if (!input_event_id) {
-      connection.release();
-      return res.status(400).json({ error: 'input_event_id is required' });
-    }
 
     // 1. Security Check: Verify Input Event belongs to authenticated user
     const [eventRows] = await connection.query(
@@ -530,8 +585,13 @@ router.post('/commit', requireAuth, async (req, res) => {
     if (interDetails) {
       const interType = getVal(accepted_items?.interaction?.type) || 'Meeting';
       const rawDateVal = getVal(accepted_items?.interaction?.date);
-      const interDate = (rawDateVal && typeof rawDateVal === 'string' && rawDateVal.trim() !== '' && !['null', 'unknown', 'undefined'].includes(rawDateVal.toLowerCase())) ? rawDateVal.trim() : null;
-      const rawTimeExpr = getVal(accepted_items?.interaction?.raw_date_expression) || getVal(accepted_items?.how_we_met?.how_we_met_notes) || null;
+      const isFullIsoDate = rawDateVal && typeof rawDateVal === 'string' && /^\d{4}-\d{2}-\d{2}/.test(rawDateVal.trim());
+      const interDate = isFullIsoDate ? rawDateVal.trim() : null;
+      const rawTimeExpr = getVal(accepted_items?.interaction?.date?.raw_expression)
+        || getVal(accepted_items?.interaction?.raw_date_expression)
+        || (rawDateVal && !isFullIsoDate && !['null', 'unknown', 'undefined', ''].includes(String(rawDateVal).toLowerCase()) ? String(rawDateVal).trim() : null)
+        || getVal(accepted_items?.how_we_met?.how_we_met_notes)
+        || null;
 
       const [iRes] = await connection.query(
         `INSERT INTO interactions (contact_id, occurred_at, raw_time_expression, interaction_type, details, follow_up_status)
@@ -633,6 +693,12 @@ router.post('/commit', requireAuth, async (req, res) => {
 router.get('/contact-history/:contactId', requireAuth, async (req, res) => {
   try {
     const userId = req.user.id;
+
+    if (isFirestoreActive()) {
+      const data = await firestoreTellService.getContactHistoryFirestore(userId, req.params.contactId);
+      return res.json(data);
+    }
+
     const contactId = Number(req.params.contactId);
     if (!contactId || isNaN(contactId)) {
       return res.status(400).json({ error: 'Invalid contact ID' });
@@ -664,7 +730,7 @@ router.get('/contact-history/:contactId', requireAuth, async (req, res) => {
     });
   } catch (err) {
     console.error('Error fetching contact history:', err);
-    return res.status(500).json({ error: 'Failed to fetch contact history' });
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Failed to fetch contact history' });
   }
 });
 

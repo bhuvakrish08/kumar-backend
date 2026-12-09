@@ -1,0 +1,40 @@
+# Cloud Run / Cloud Build source upload exclusions
+# Prevents leaking secrets, service-account keys, local uploads, or temporary files.
+
+.git
+.gitignore
+.dockerignore
+node_modules/
+*/node_modules/
+
+# Environment variables and secrets
+.env
+.env.*
+serviceAccountKey.json
+config/serviceAccount*.json
+serviceAccount*.json
+service-account*.json
+*-firebase-adminsdk-*.json
+credentials*.json
+*.pem
+*.key
+
+# Local uploads (ephemeral storage uses Firebase Storage in Cloud Run)
+uploads/
+uploads/*
+
+# Test credentials, reports, logs, and local temporary files
+test_credentials*
+test-credentials*
+tmp/
+temp/
+*.tmp
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+eval/*.report.json
+*REPORT*.json
+*REPORT*.md
