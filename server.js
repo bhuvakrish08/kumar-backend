@@ -29,8 +29,8 @@ const { getFirebaseStatus } = require('./config/firebase');
 const { getDbEngine, checkActiveDbHealth } = require('./src/services/dbEngine');
 
 const app = express();
-const PORT = Number(process.env.PORT || 5000);
-const HOST = process.env.HOST || '0.0.0.0';
+const PORT = Number(process.env.PORT || 8080);
+const HOST = '0.0.0.0';
 
 // Trust reverse proxy (Cloud Run, Firebase App Hosting, Nginx, Cloudflare SSL termination)
 app.set('trust proxy', 1);
