@@ -10,6 +10,7 @@
     "test": "node test_suite.js",
     "test:firebase": "node eval/run_firebase_readiness_tests.js",
     "test:firebase-auth": "node eval/run_firebase_auth_tests.js",
+    "test:user-migration": "node eval/run_user_migration_tests.js",
     "auth:migrate:dry": "node scripts/migrate_users_to_firebase_auth.js --dry-run",
     "auth:migrate": "node scripts/migrate_users_to_firebase_auth.js --execute",
     "migrate": "node migrate_db.js",

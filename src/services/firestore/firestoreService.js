@@ -484,16 +484,18 @@ async function updateUserFields(userId, fields) {
 }
 
 /**
- * Atomically binds an existing Firestore user document to a Firebase Authentication UID,
- * refusing to overwrite if already bound to a different UID.
+ * Performs a single-document Firestore conditional transaction to record `firebase_uid`
+ * on an existing Firestore `users` document, refusing to overwrite if already mapped
+ * to a different UID. Note: Firebase Auth user creation and this Firestore write are
+ * separate service operations, not a single distributed cross-service atomic transaction.
  */
-async function linkUserFirebaseUid(userId, firebaseUid) {
+async function linkUserFirebaseUid(userId, firebaseUid, dbOverride = null) {
   const uid = parseDocId(userId);
   const fbUid = String(firebaseUid || '').trim();
   if (!uid || !fbUid) {
     throw new Error('Both userId and firebaseUid are required to link Firebase Authentication UID');
   }
-  const db = getDb();
+  const db = dbOverride || getDb();
   return db.runTransaction(async (tx) => {
     const userRef = db.collection('users').doc(uid);
     const snap = await tx.get(userRef);
