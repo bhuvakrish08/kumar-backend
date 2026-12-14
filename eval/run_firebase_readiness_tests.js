@@ -118,7 +118,7 @@ async function runReadinessTests() {
     () => {}
   );
   assert.strictEqual(rbacStatus, 403);
-  console.log('  ✅ [5/8] Firebase Bearer 401 guard and separated RBAC 403 enforcement verified.');
+  console.log('  ✅ [5/8] JWT 401 guard and separated RBAC 403 enforcement verified.');
   passed++;
 
   const tokens = buildContactSearchTokens({

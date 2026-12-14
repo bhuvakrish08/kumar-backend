@@ -3,8 +3,10 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 process.env.AI_PROVIDER = 'rule-engine';
 const http = require('http');
 const express = require('express');
+const cookieParser = require('cookie-parser');
+const bcrypt = require('bcryptjs');
 const { getPool } = require('./db');
-const { getDb, getFirebaseAuth } = require('./config/firebase');
+const { getDb } = require('./config/firebase');
 const { getDbEngine } = require('./src/services/dbEngine');
 const {
   getUserByUsernameOrEmail,
@@ -47,6 +49,7 @@ const { runSprint3A1SecurityEval } = require('./eval/run_sprint3a1_security_eval
 
 // Create test application
 const app = express();
+app.use(cookieParser());
 app.use(express.json());
 
 app.use('/api/v1/auth', authRoutes);
@@ -156,14 +159,15 @@ function assertNoBodyTokens(body, label) {
   }
 }
 
-async function ensureTestUser(activeEngine, pool, { username, email, firebaseUid }) {
+async function ensureTestUser(activeEngine, pool, { username, email, passwordHash }) {
   if (activeEngine === 'firestore') {
     const existing = await getUserByUsernameOrEmail(username);
     if (existing) {
       await updateUserFields(existing.id, {
         email: email.toLowerCase(),
         email_lower: email.toLowerCase(),
-        firebase_uid: firebaseUid,
+        password: passwordHash,
+        password_hash: passwordHash,
         is_demo_account: false,
         role: 'owner',
         isActive: true
@@ -175,16 +179,15 @@ async function ensureTestUser(activeEngine, pool, { username, email, firebaseUid
       name: username,
       full_name: username,
       email,
-      password_hash: null,
-      firebase_uid: firebaseUid,
+      password_hash: passwordHash,
       is_demo_account: false
     });
     return created.id;
   }
 
   await pool.query(
-    'INSERT INTO users (username, email, firebase_uid, is_demo_account) VALUES (?, ?, ?, FALSE) ON DUPLICATE KEY UPDATE email = ?, firebase_uid = ?, is_demo_account = FALSE',
-    [username, email, firebaseUid, email, firebaseUid]
+    'INSERT INTO users (username, email, password, password_hash, is_demo_account) VALUES (?, ?, ?, ?, FALSE) ON DUPLICATE KEY UPDATE email = ?, password = ?, password_hash = ?, is_demo_account = FALSE',
+    [username, email, passwordHash, passwordHash, email, passwordHash, passwordHash]
   );
   const [[row]] = await pool.query('SELECT id FROM users WHERE username = ? LIMIT 1', [username]);
   return row.id;
@@ -234,7 +237,7 @@ async function cleanupSyntheticFirestoreOwner(ownerId, { deleteUserDoc = false }
 }
 
 async function runTests() {
-  console.log('🧪 Starting Dossier Automated Verification Suite (Firebase Auth Mode)...\n');
+  console.log('🧪 Starting Dossier Automated Verification Suite (Traditional JWT + HttpOnly Cookie Mode)...\n');
 
   process.env.AI_PROVIDER = process.env.AI_PROVIDER || 'rule-engine';
 
@@ -242,63 +245,45 @@ async function runTests() {
   console.log(`[Test Suite] Active DB Engine: ${activeEngine}${AUTH_ONLY ? ' (auth-only mode)' : ''}`);
 
   const pool = activeEngine === 'mysql' ? getPool() : null;
-
-  const fbUidA = 'ts_firebase_uid_user_a';
-  const fbUidB = 'ts_firebase_uid_user_b';
   const regUnique = `reguser_${Date.now()}`;
-  const fbUidReg = `ts_firebase_uid_${regUnique}`;
+  const testPass = 'TestSuitePass#2026!';
+  const testPassHash = await bcrypt.hash(testPass, 10);
 
   const userAId = await ensureTestUser(activeEngine, pool, {
     username: 'test_suite_user_a',
     email: 'ts_user_a@example.com',
-    firebaseUid: fbUidA
+    passwordHash: testPassHash
   });
   const userBId = await ensureTestUser(activeEngine, pool, {
     username: 'test_suite_user_b',
     email: 'ts_user_b@example.com',
-    firebaseUid: fbUidB
+    passwordHash: testPassHash
   });
   console.log(`[Test Suite] Seeded isolated User A (${userAId}) & User B (${userBId}) in ${activeEngine}.`);
-
-  // Stub verifyIdToken on singleton Firebase Auth instance for isolated synthetic tokens
-  const fbAuth = getFirebaseAuth();
-  const originalVerifyIdToken = fbAuth.verifyIdToken.bind(fbAuth);
-  fbAuth.verifyIdToken = async (token, checkRevoked) => {
-    if (token === 'ts_token_a') return { uid: fbUidA, email: 'ts_user_a@example.com' };
-    if (token === 'ts_token_b') return { uid: fbUidB, email: 'ts_user_b@example.com' };
-    if (token === 'ts_token_reg') return { uid: fbUidReg, email: `${regUnique}@example.com` };
-    if (token === 'ts_token_invalid') {
-      const err = new Error('Invalid Firebase ID token');
-      err.code = 'auth/argument-error';
-      throw err;
-    }
-    return originalVerifyIdToken(token, checkRevoked);
-  };
 
   const server = app.listen(0);
   let registeredTempUserId = null;
 
   try {
     // ---------------------------------------------------------------
-    // TEST 1: Missing Bearer Token on /register and /me Rejected (401)
+    // TEST 1: Missing Auth Cookie/Token on /me Rejected (401)
     // ---------------------------------------------------------------
-    console.log('1️⃣ Testing Missing Firebase Bearer Token Rejection (401)...');
-    const unauthReg = await request(server, 'POST', '/api/v1/auth/register', {}, {
-      username: 'shortuser',
-      mobile_no: '9999999999'
-    });
-    if (unauthReg.statusCode !== 401) {
-      throw new Error(`FAILED: Unauthenticated /register was not rejected! Got: ${formatSafeResponseDiag(unauthReg)}`);
+    console.log('1️⃣ Testing Unauthenticated /me Rejection (401)...');
+    const unauthMe = await request(server, 'GET', '/api/v1/auth/me', {});
+    if (unauthMe.statusCode !== 401) {
+      throw new Error(`FAILED: Unauthenticated /me was not rejected! Got: ${formatSafeResponseDiag(unauthMe)}`);
     }
-    console.log('   ✅ Unauthenticated /auth/register rejected with HTTP 401.');
+    console.log('   ✅ Unauthenticated /auth/me rejected with HTTP 401.');
 
     // ---------------------------------------------------------------
-    // TEST 2: Registration Onboarding with Verified Firebase ID Token
+    // TEST 2: Registration (/api/v1/auth/register) with Bcrypt & HttpOnly Cookies
     // ---------------------------------------------------------------
-    console.log('2️⃣ Testing Profile Onboarding (/api/v1/auth/register) with Firebase Bearer Token...');
-    const regRes = await request(server, 'POST', '/api/v1/auth/register', { Authorization: 'Bearer ts_token_reg' }, {
+    console.log('2️⃣ Testing User Registration (/api/v1/auth/register)...');
+    const regRes = await request(server, 'POST', '/api/v1/auth/register', {}, {
       username: regUnique,
+      email: `${regUnique}@example.com`,
       mobile_no: '9999999999',
+      password: testPass,
       role: 'superadmin' // Must be ignored by backend!
     });
 
@@ -310,14 +295,35 @@ async function runTests() {
       throw new Error(`Security Violation: Client-supplied role was not ignored! Got: ${regRes.body?.user?.role}`);
     }
     assertNoBodyTokens(regRes.body, 'Registration');
-    console.log('   ✅ Profile onboarded cleanly with trusted role=owner and zero custom tokens.');
+    const regAccessCookie = parseCookie(regRes.cookies, 'dossier_session');
+    if (!regAccessCookie) {
+      throw new Error('Registration did not set dossier_session HttpOnly cookie');
+    }
+    console.log('   ✅ Registered cleanly with trusted role=owner, HttpOnly cookies, and zero body tokens.');
 
     // ---------------------------------------------------------------
-    // TEST 3: Authenticate User A and User B via Firebase Bearer Tokens
+    // TEST 3: Authenticate User A and User B via POST /api/v1/auth/login
     // ---------------------------------------------------------------
-    console.log('3️⃣ Testing Firebase Bearer Authentication Isolation for User A & User B...');
-    const headersA = { Authorization: 'Bearer ts_token_a' };
-    const headersB = { Authorization: 'Bearer ts_token_b' };
+    console.log('3️⃣ Testing JWT Cookie Login & Isolation for User A & User B...');
+    const loginA = await request(server, 'POST', '/api/v1/auth/login', {}, {
+      username: 'ts_user_a@example.com',
+      password: testPass
+    });
+    const loginB = await request(server, 'POST', '/api/v1/auth/login', {}, {
+      username: 'test_suite_user_b',
+      password: testPass
+    });
+    const cookieA = parseCookie(loginA.cookies, 'dossier_session');
+    const refreshA = parseCookie(loginA.cookies, 'dossier_refresh');
+    const cookieB = parseCookie(loginB.cookies, 'dossier_session');
+    if (loginA.statusCode !== 200 || !cookieA || loginB.statusCode !== 200 || !cookieB) {
+      throw new Error(`Login failed to return HttpOnly session cookies (${formatSafeResponseDiag(loginA)} / ${formatSafeResponseDiag(loginB)})`);
+    }
+    assertNoBodyTokens(loginA.body, 'LoginA');
+    assertNoBodyTokens(loginB.body, 'LoginB');
+
+    const headersA = { Cookie: `dossier_session=${cookieA}; dossier_refresh=${refreshA}`, 'X-CSRF-Token': loginA.body.csrfToken };
+    const headersB = { Cookie: `dossier_session=${cookieB}`, 'X-CSRF-Token': loginB.body.csrfToken };
 
     const meA = await request(server, 'GET', '/api/v1/auth/me', headersA);
     const meB = await request(server, 'GET', '/api/v1/auth/me', headersB);
@@ -327,42 +333,42 @@ async function runTests() {
     if (meB.statusCode !== 200 || String(meB.body?.user?.id) !== String(userBId) || meB.body?.user?.username !== 'test_suite_user_b') {
       throw new Error(`User B /auth/me verification failed: ${formatSafeResponseDiag(meB)}`);
     }
-    console.log('   ✅ User A & User B verified /api/v1/auth/me cleanly via Firebase Bearer tokens.');
+    console.log('   ✅ User A & User B logged in and verified /api/v1/auth/me via HttpOnly JWT cookies.');
 
     // ---------------------------------------------------------------
-    // TEST 4: Reject Legacy Cookie & Invalid Bearer Token
+    // TEST 4: Reject Forged Cookie & Invalid Password
     // ---------------------------------------------------------------
-    console.log('4️⃣ Testing Rejection of Legacy Cookies and Invalid Bearer Tokens...');
-    const legacyCookieRes = await request(server, 'GET', '/api/v1/contacts', { Cookie: 'dossier_session=legacy.jwt.cookie' });
-    if (legacyCookieRes.statusCode !== 401) {
-      throw new Error(`Security Violation: Server accepted legacy cookie auth! (${formatSafeResponseDiag(legacyCookieRes)})`);
+    console.log('4️⃣ Testing Rejection of Forged Cookies and Invalid Credentials...');
+    const forgedCookieRes = await request(server, 'GET', '/api/v1/contacts', { Cookie: 'dossier_session=forged.jwt.cookie' });
+    if (forgedCookieRes.statusCode !== 401) {
+      throw new Error(`Security Violation: Server accepted forged cookie! (${formatSafeResponseDiag(forgedCookieRes)})`);
     }
-    const invalidBearerRes = await request(server, 'GET', '/api/v1/contacts', { Authorization: 'Bearer ts_token_invalid' });
-    if (invalidBearerRes.statusCode !== 401) {
-      throw new Error(`Security Violation: Server accepted invalid Bearer token! (${formatSafeResponseDiag(invalidBearerRes)})`);
+    const invalidLoginRes = await request(server, 'POST', '/api/v1/auth/login', {}, { username: 'ts_user_a@example.com', password: 'WrongPassword!' });
+    if (invalidLoginRes.statusCode !== 401) {
+      throw new Error(`Security Violation: Server accepted invalid password! (${formatSafeResponseDiag(invalidLoginRes)})`);
     }
-    console.log('   ✅ Legacy cookies & invalid Bearer tokens rejected with HTTP 401.');
+    console.log('   ✅ Forged cookies & invalid passwords rejected with HTTP 401.');
 
     // ---------------------------------------------------------------
-    // TEST 5: Logout Endpoint Clears Server Auth Cache & Preserves User B
+    // TEST 5: Logout Revokes User A Refresh Session & Preserves User B
     // ---------------------------------------------------------------
-    console.log('5️⃣ Testing Logout Cache Clear Endpoint...');
-    const logoutRes = await request(server, 'POST', '/api/v1/auth/logout', headersA, { revokeSessions: false });
+    console.log('5️⃣ Testing Logout & Independent User B Session...');
+    const logoutRes = await request(server, 'POST', '/api/v1/auth/logout', headersA, {});
     if (logoutRes.statusCode !== 200) {
       throw new Error(`Logout failed: ${formatSafeResponseDiag(logoutRes)}`);
     }
-    const noHeaderMe = await request(server, 'GET', '/api/v1/auth/me', {});
-    if (noHeaderMe.statusCode !== 401) {
-      throw new Error(`Unauthenticated /auth/me should return 401, got ${formatSafeResponseDiag(noHeaderMe)}`);
+    const refreshAfterLogout = await request(server, 'POST', '/api/v1/auth/refresh', { Cookie: `dossier_refresh=${refreshA}`, 'X-Requested-With': 'XMLHttpRequest' }, {});
+    if (refreshAfterLogout.statusCode !== 401) {
+      throw new Error(`Revoked refresh session should return 401, got ${formatSafeResponseDiag(refreshAfterLogout)}`);
     }
     const stillValidB = await request(server, 'GET', '/api/v1/auth/me', headersB);
     if (stillValidB.statusCode !== 200 || String(stillValidB.body?.user?.id) !== String(userBId)) {
       throw new Error(`User B session broke after User A logout: ${formatSafeResponseDiag(stillValidB)}`);
     }
-    console.log('   ✅ Logout endpoint & independent User B verification passed.');
+    console.log('   ✅ Logout revocation & independent User B verification passed.');
 
     if (AUTH_ONLY) {
-      console.log(`\n🎉 FIREBASE AUTH VERIFICATION PASSED (${activeEngine} mode, Tests 1-5)! 🎉\n`);
+      console.log(`\n🎉 TRADITIONAL JWT AUTH VERIFICATION PASSED (${activeEngine} mode, Tests 1-5)! 🎉\n`);
       return;
     }
 
@@ -902,7 +908,6 @@ async function runTests() {
         console.warn('[Test Suite] Non-fatal synthetic cleanup warning:', cleanupErr.message);
       }
     }
-    fbAuth.verifyIdToken = originalVerifyIdToken;
     server.close();
   }
 }

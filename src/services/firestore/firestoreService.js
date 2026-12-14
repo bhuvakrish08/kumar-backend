@@ -569,6 +569,158 @@ async function markPasswordResetUsed(resetId) {
   await db.collection('password_resets').doc(String(resetId)).update({ used: true });
 }
 
+async function updateUserPasswordHash(userId, newBcryptHash, dbOverride = null) {
+  const uid = parseDocId(userId);
+  if (!uid || uid === '_schema') {
+    const err = new Error('User not found');
+    err.statusCode = 404;
+    throw err;
+  }
+  const db = dbOverride || getDb();
+  let targetRef = db.collection('users').doc(uid);
+  let snap = await targetRef.get();
+  if (!snap.exists && !isNaN(Number(uid))) {
+    const qSnap = await db.collection('users').where('id', '==', Number(uid)).limit(1).get();
+    if (!qSnap.empty) {
+      snap = qSnap.docs[0];
+      targetRef = snap.ref;
+    }
+  }
+  if (!snap.exists || isSchemaSampleDoc(snap)) {
+    const err = new Error('User not found');
+    err.statusCode = 404;
+    throw err;
+  }
+  const now = new Date().toISOString();
+  await targetRef.update({
+    password: newBcryptHash,
+    password_hash: newBcryptHash,
+    password_reset_required: false,
+    updated_at: now
+  });
+  try {
+    const { invalidateUserAuthCache } = require('../../../middleware/authMiddleware');
+    invalidateUserAuthCache(uid);
+    invalidateUserAuthCache(targetRef.id);
+  } catch {
+    // Optional cache invalidation
+  }
+  return { id: snap.data().id !== undefined ? snap.data().id : snap.id, updated_at: now };
+}
+
+// =========================================================================
+// REFRESH TOKENS (HASHED ROTATION & REVOCATION)
+// =========================================================================
+
+async function createRefreshTokenRecord({ jti, userId, familyId, tokenHash, expiresAt }, dbOverride = null) {
+  const db = dbOverride || getDb();
+  const now = new Date().toISOString();
+  const payload = {
+    jti: String(jti),
+    user_id: String(userId),
+    family_id: String(familyId),
+    token_hash: String(tokenHash),
+    expires_at: expiresAt instanceof Date ? expiresAt.toISOString() : String(expiresAt),
+    revoked: false,
+    created_at: now
+  };
+  await db.collection('refresh_tokens').doc(String(jti)).set(payload);
+  return payload;
+}
+
+async function revokeRefreshTokenFamily(familyId, reason = 'family_revoked', dbOverride = null) {
+  if (!familyId) return 0;
+  const db = dbOverride || getDb();
+  const snap = await db.collection('refresh_tokens').where('family_id', '==', String(familyId)).get();
+  if (snap.empty) return 0;
+  const now = new Date().toISOString();
+  const toRevoke = snap.docs.filter((d) => !isSchemaSampleDoc(d) && d.data().revoked !== true);
+  if (toRevoke.length === 0) return 0;
+  const ops = toRevoke.map((d) => (batch) =>
+    batch.update(d.ref, { revoked: true, revoked_reason: reason, revoked_at: now })
+  );
+  await commitOpsInBatches(db, ops, 450);
+  return toRevoke.length;
+}
+
+async function revokeAllUserRefreshTokens(userId, reason = 'revoked_all', dbOverride = null) {
+  if (userId === undefined || userId === null) return 0;
+  const db = dbOverride || getDb();
+  const snap = await db.collection('refresh_tokens').where('user_id', '==', String(userId)).get();
+  if (snap.empty) return 0;
+  const now = new Date().toISOString();
+  const toRevoke = snap.docs.filter((d) => !isSchemaSampleDoc(d) && d.data().revoked !== true);
+  if (toRevoke.length === 0) return 0;
+  const ops = toRevoke.map((d) => (batch) =>
+    batch.update(d.ref, { revoked: true, revoked_reason: reason, revoked_at: now })
+  );
+  await commitOpsInBatches(db, ops, 450);
+  return toRevoke.length;
+}
+
+async function revokeRefreshTokenRecord(jti, reason = 'logout', dbOverride = null) {
+  if (!jti) return false;
+  const db = dbOverride || getDb();
+  const ref = db.collection('refresh_tokens').doc(String(jti));
+  const snap = await ref.get();
+  if (!snap.exists || isSchemaSampleDoc(snap)) return false;
+  if (snap.data().revoked === true) return true;
+  await ref.update({
+    revoked: true,
+    revoked_reason: reason,
+    revoked_at: new Date().toISOString()
+  });
+  return true;
+}
+
+async function rotateRefreshTokenRecord(oldJti, oldTokenHash, newRecord, dbOverride = null) {
+  const db = dbOverride || getDb();
+  const outcome = await db.runTransaction(async (tx) => {
+    const oldRef = db.collection('refresh_tokens').doc(String(oldJti));
+    const oldSnap = await tx.get(oldRef);
+    if (!oldSnap.exists || isSchemaSampleDoc(oldSnap)) {
+      return { ok: false, reason: 'not_found' };
+    }
+    const oldData = oldSnap.data();
+    const now = new Date().toISOString();
+
+    if (oldData.token_hash !== String(oldTokenHash)) {
+      return { ok: false, reason: 'hash_mismatch', familyId: oldData.family_id };
+    }
+    if (oldData.revoked === true) {
+      return { ok: false, reason: 'reused', familyId: oldData.family_id, userId: oldData.user_id };
+    }
+    const expMs = new Date(oldData.expires_at).getTime();
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+      tx.update(oldRef, { revoked: true, revoked_reason: 'expired', revoked_at: now });
+      return { ok: false, reason: 'expired' };
+    }
+
+    const newRef = db.collection('refresh_tokens').doc(String(newRecord.jti));
+    tx.update(oldRef, {
+      revoked: true,
+      replaced_by: String(newRecord.jti),
+      revoked_reason: 'rotated',
+      revoked_at: now
+    });
+    tx.set(newRef, {
+      jti: String(newRecord.jti),
+      user_id: String(newRecord.userId),
+      family_id: String(newRecord.familyId),
+      token_hash: String(newRecord.tokenHash),
+      expires_at: newRecord.expiresAt instanceof Date ? newRecord.expiresAt.toISOString() : String(newRecord.expiresAt),
+      revoked: false,
+      created_at: now
+    });
+    return { ok: true, familyId: oldData.family_id, userId: oldData.user_id };
+  });
+
+  if (!outcome.ok && (outcome.reason === 'reused' || outcome.reason === 'hash_mismatch') && outcome.familyId) {
+    await revokeRefreshTokenFamily(outcome.familyId, `security_${outcome.reason}`, db);
+  }
+  return outcome;
+}
+
 // =========================================================================
 // SOURCES & CONTACT_SOURCES SYNC
 // =========================================================================
@@ -1881,6 +2033,12 @@ module.exports = {
   createPasswordReset,
   getLatestPasswordReset,
   markPasswordResetUsed,
+  updateUserPasswordHash,
+  createRefreshTokenRecord,
+  rotateRefreshTokenRecord,
+  revokeRefreshTokenRecord,
+  revokeRefreshTokenFamily,
+  revokeAllUserRefreshTokens,
   listSources,
   createSource,
   renameSource,

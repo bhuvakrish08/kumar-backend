@@ -15,7 +15,6 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const { initializeApp, getApps, getApp, applicationDefault, cert } = require('firebase-admin/app');
 const { getFirestore, FieldValue, Timestamp } = require('firebase-admin/firestore');
 const { getStorage } = require('firebase-admin/storage');
-const { getAuth } = require('firebase-admin/auth');
 
 let initializedApp = null;
 let firestoreInstance = null;
@@ -31,10 +30,6 @@ function storageCompat(appInstance) {
   return getStorage(appInstance || getFirebaseApp());
 }
 
-function authCompat(appInstance) {
-  return getAuth(appInstance || getFirebaseApp());
-}
-
 const admin = {
   get apps() {
     return getApps();
@@ -46,8 +41,7 @@ const admin = {
     cert
   },
   firestore: firestoreCompat,
-  storage: storageCompat,
-  auth: authCompat
+  storage: storageCompat
 };
 
 function resolveCredentialsEnvPath() {
@@ -184,10 +178,6 @@ function getStorageBucket() {
   return bucketName ? getStorage(app).bucket(bucketName) : getStorage(app).bucket();
 }
 
-function getFirebaseAuth() {
-  return getAuth(getFirebaseApp());
-}
-
 /**
  * CLI-friendly initializer helper (used by initializeDatabase.js, checkDatabase.js, resetDatabase.js)
  */
@@ -226,7 +216,6 @@ module.exports = {
   getFirebaseApp,
   getDb,
   getStorageBucket,
-  getFirebaseAuth,
   initFirebase,
   getProjectId,
   isEmulatorMode,
