@@ -19,11 +19,18 @@ function includesIgnoreCase(haystack, needle) {
   return String(haystack).toLowerCase().includes(String(needle).toLowerCase());
 }
 
-async function retrieveContactDetailsFirestore(userId, askIntent) {
+async function resolveContacts(userId, options = {}) {
+  if (Array.isArray(options?.preloadedContacts)) {
+    return options.preloadedContacts;
+  }
+  return listAllContacts(userId);
+}
+
+async function retrieveContactDetailsFirestore(userId, askIntent, rawQuery = '', options = {}) {
   const entityClues = askIntent.entity_clues || [];
   if (entityClues.length === 0) return null;
 
-  const contacts = await listAllContacts(userId);
+  const contacts = await resolveContacts(userId, options);
   const matched = contacts.filter((c) =>
     entityClues.some((clue) =>
       includesIgnoreCase(c.first_name, clue) ||
@@ -149,13 +156,13 @@ async function retrieveCommitmentsFirestore(userId, askIntent) {
   };
 }
 
-async function retrieveRelationshipsFirestore(userId, askIntent) {
+async function retrieveRelationshipsFirestore(userId, askIntent, rawQuery = '', options = {}) {
   const relClues = askIntent.relationship_clues || [];
   const orgClues = askIntent.organization_clues || [];
   const entityClues = askIntent.entity_clues || [];
   const topicClues = askIntent.topic_clues || [];
 
-  const contacts = await listAllContacts(userId);
+  const contacts = await resolveContacts(userId, options);
   const matched = contacts
     .filter((c) => {
       if (entityClues.length > 0 && !relClues.some((r) => entityClues.includes(r))) {
@@ -213,12 +220,12 @@ async function retrieveRelationshipsFirestore(userId, askIntent) {
   };
 }
 
-async function retrieveOrganizationContextFirestore(userId, askIntent) {
+async function retrieveOrganizationContextFirestore(userId, askIntent, rawQuery = '', options = {}) {
   const orgClues = askIntent.organization_clues || [];
   if (orgClues.length === 0) return null;
 
   const targetOrg = orgClues[0];
-  const contacts = await listAllContacts(userId);
+  const contacts = await resolveContacts(userId, options);
   const matched = contacts
     .filter((c) =>
       includesIgnoreCase(c.company_name, targetOrg) ||
@@ -250,14 +257,14 @@ async function retrieveOrganizationContextFirestore(userId, askIntent) {
   };
 }
 
-async function retrieveTopicContextFirestore(userId, askIntent) {
+async function retrieveTopicContextFirestore(userId, askIntent, rawQuery = '', options = {}) {
   const topics = askIntent.topic_clues || [];
   const relClues = askIntent.relationship_clues || [];
   const entityClues = askIntent.entity_clues || [];
   if (topics.length === 0 && entityClues.length === 0) return null;
 
   const topic = topics[0] || '';
-  const contacts = await listAllContacts(userId);
+  const contacts = await resolveContacts(userId, options);
 
   const matched = contacts
     .map((c) => {
@@ -305,9 +312,9 @@ async function retrieveTopicContextFirestore(userId, askIntent) {
   };
 }
 
-async function retrieveGeneralSearchFirestore(userId, askIntent, rawQuery) {
+async function retrieveGeneralSearchFirestore(userId, askIntent, rawQuery, options = {}) {
   const q = rawQuery.trim();
-  const contacts = await listAllContacts(userId);
+  const contacts = await resolveContacts(userId, options);
 
   const buildHaystack = (c) => [
     c.first_name, c.middle_name, c.last_name, c.nickname, c.company_name, c.job_title,

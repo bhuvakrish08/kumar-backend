@@ -174,11 +174,7 @@ router.patch('/:id/complete', requireAuth, async (req, res) => {
     const commitmentId = req.params.id;
 
     if (isFirestoreActive()) {
-      const list = await firestoreService.listCommitments(userId);
-      const current = list.find((c) => String(c.id) === String(commitmentId));
-      if (!current) return res.status(404).json({ error: 'Commitment not found' });
-      const newStatus = current.status === 'COMPLETED' ? 'OPEN' : 'COMPLETED';
-      const updated = await firestoreService.updateCommitment(userId, commitmentId, { status: newStatus });
+      const updated = await firestoreService.toggleCommitmentComplete(userId, commitmentId);
       return res.json(updated);
     }
 

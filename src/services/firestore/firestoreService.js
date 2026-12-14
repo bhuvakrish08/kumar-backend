@@ -79,6 +79,26 @@ function normalizeOwnerId(ownerId) {
   return String(ownerId);
 }
 
+const inFlightByDb = new WeakMap();
+
+function coalesceInFlight(db, key, factory) {
+  let dbMap = inFlightByDb.get(db);
+  if (!dbMap) {
+    dbMap = new Map();
+    inFlightByDb.set(db, dbMap);
+  }
+  if (dbMap.has(key)) {
+    return dbMap.get(key);
+  }
+  const p = Promise.resolve()
+    .then(factory)
+    .finally(() => {
+      dbMap.delete(key);
+    });
+  dbMap.set(key, p);
+  return p;
+}
+
 /**
  * Reads system/counters once during a transaction's read phase so multiple sequential IDs
  * can be reserved cleanly before any writes occur (strict read-before-write compliance).
@@ -310,20 +330,33 @@ async function getUserByUsernameOrEmail(identifier) {
     return found ? serializeDoc(found) : null;
   };
 
-  const byUsername = await db.collection('users').where('username', '==', raw).limit(5).get();
-  const u1 = pickValid(byUsername);
-  if (u1) return u1;
+  if (raw.includes('@')) {
+    const [byEmail, byEmailExact] = await Promise.all([
+      db.collection('users').where('email_lower', '==', lower).limit(5).get(),
+      db.collection('users').where('email', '==', lower).limit(5).get()
+    ]);
+    const emailMatch = pickValid(byEmail) || pickValid(byEmailExact);
+    if (emailMatch) return emailMatch;
 
-  const byUsernameLower = await db.collection('users').where('username_lower', '==', lower).limit(5).get();
-  const u2 = pickValid(byUsernameLower);
-  if (u2) return u2;
+    const [byUsername, byUsernameLower] = await Promise.all([
+      db.collection('users').where('username', '==', raw).limit(5).get(),
+      db.collection('users').where('username_lower', '==', lower).limit(5).get()
+    ]);
+    return pickValid(byUsername) || pickValid(byUsernameLower);
+  }
 
-  const byEmail = await db.collection('users').where('email_lower', '==', lower).limit(5).get();
-  const u3 = pickValid(byEmail);
-  if (u3) return u3;
+  const [byUsername, byUsernameLower] = await Promise.all([
+    db.collection('users').where('username', '==', raw).limit(5).get(),
+    db.collection('users').where('username_lower', '==', lower).limit(5).get()
+  ]);
+  const usernameMatch = pickValid(byUsername) || pickValid(byUsernameLower);
+  if (usernameMatch) return usernameMatch;
 
-  const byEmailExact = await db.collection('users').where('email', '==', lower).limit(5).get();
-  return pickValid(byEmailExact);
+  const [byEmail, byEmailExact] = await Promise.all([
+    db.collection('users').where('email_lower', '==', lower).limit(5).get(),
+    db.collection('users').where('email', '==', lower).limit(5).get()
+  ]);
+  return pickValid(byEmail) || pickValid(byEmailExact);
 }
 
 async function getUserByEmail(email) {
@@ -334,12 +367,11 @@ async function getUserByEmail(email) {
     return found ? serializeDoc(found) : null;
   };
 
-  const byEmailLower = await db.collection('users').where('email_lower', '==', lower).limit(5).get();
-  const u1 = pickValid(byEmailLower);
-  if (u1) return u1;
-
-  const byEmail = await db.collection('users').where('email', '==', lower).limit(5).get();
-  return pickValid(byEmail);
+  const [byEmailLower, byEmail] = await Promise.all([
+    db.collection('users').where('email_lower', '==', lower).limit(5).get(),
+    db.collection('users').where('email', '==', lower).limit(5).get()
+  ]);
+  return pickValid(byEmailLower) || pickValid(byEmail);
 }
 
 async function createUser({ username, name, full_name, email, mobile_no, password_hash, firebase_uid = null, phone_region = null, is_demo_account = false }) {
@@ -436,6 +468,13 @@ async function updateUserFields(userId, fields) {
     updateData.email_lower = updateData.email;
   }
   await targetRef.update(updateData);
+  try {
+    const { invalidateUserAuthCache } = require('../../../middleware/authMiddleware');
+    invalidateUserAuthCache(uid);
+    invalidateUserAuthCache(targetRef.id);
+  } catch {
+    // Optional cache invalidation
+  }
 }
 
 async function createPasswordReset({ user_id, email, otp, expires_at }) {
@@ -496,16 +535,18 @@ async function listSources(userId) {
   const db = getDb();
   const uid = normalizeOwnerId(userId);
   if (!uid || uid === '_schema') return [];
-  const snap = await db.collection('sources').where('owner_user_id', '==', uid).get();
-  const rows = snap.docs
-    .filter((d) => !isSchemaSampleDoc(d))
-    .map(serializeDoc)
-    .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-  return rows.map((s) => ({
-    id: s.id,
-    name: s.name,
-    contact_count: Number(s.contact_count || 0)
-  }));
+  return coalesceInFlight(db, `listSources:${uid}`, async () => {
+    const snap = await db.collection('sources').where('owner_user_id', '==', uid).get();
+    const rows = snap.docs
+      .filter((d) => !isSchemaSampleDoc(d))
+      .map(serializeDoc)
+      .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    return rows.map((s) => ({
+      id: s.id,
+      name: s.name,
+      contact_count: Number(s.contact_count || 0)
+    }));
+  });
 }
 
 async function createSource(userId, rawName) {
@@ -692,34 +733,36 @@ async function listAllContacts(userId) {
   const db = getDb();
   const uid = normalizeOwnerId(userId);
   if (!uid || uid === '_schema') return [];
-  const allRows = [];
-  let lastSnap = null;
-  const pageSize = 500;
+  return coalesceInFlight(db, `listAllContacts:${uid}`, async () => {
+    const allRows = [];
+    let lastSnap = null;
+    const pageSize = 500;
 
-  while (true) {
-    let q = db
-      .collection('contacts')
-      .where('owner_user_id', '==', uid)
-      .orderBy(FieldPath.documentId())
-      .limit(pageSize);
+    while (true) {
+      let q = db
+        .collection('contacts')
+        .where('owner_user_id', '==', uid)
+        .orderBy(FieldPath.documentId())
+        .limit(pageSize);
 
-    if (lastSnap) {
-      q = q.startAfter(lastSnap);
+      if (lastSnap) {
+        q = q.startAfter(lastSnap);
+      }
+
+      const snap = await q.get();
+      if (snap.empty) break;
+
+      snap.docs.forEach((docSnap) => {
+        if (!isSchemaSampleDoc(docSnap)) {
+          allRows.push(serializeDoc(docSnap));
+        }
+      });
+      if (snap.docs.length < pageSize) break;
+      lastSnap = snap.docs[snap.docs.length - 1];
     }
 
-    const snap = await q.get();
-    if (snap.empty) break;
-
-    snap.docs.forEach((docSnap) => {
-      if (!isSchemaSampleDoc(docSnap)) {
-        allRows.push(serializeDoc(docSnap));
-      }
-    });
-    if (snap.docs.length < pageSize) break;
-    lastSnap = snap.docs[snap.docs.length - 1];
-  }
-
-  return allRows;
+    return allRows;
+  });
 }
 
 function sortContactsAlphabetically(rows) {
@@ -1727,6 +1770,32 @@ async function updateCommitment(userId, commitmentId, { status, title, details, 
   return { ...serializeDoc(snap), ...updateFields };
 }
 
+async function toggleCommitmentComplete(userId, commitmentId) {
+  const db = getDb();
+  const uid = normalizeOwnerId(userId);
+  const cmRef = db.collection('commitments').doc(String(commitmentId));
+
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(cmRef);
+    if (!snap.exists || isSchemaSampleDoc(snap) || String(snap.data().owner_user_id) !== uid) {
+      const err = new Error('Commitment not found');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    const existing = serializeDoc(snap);
+    const newStatus = existing.status === 'COMPLETED' ? 'OPEN' : 'COMPLETED';
+    const now = new Date().toISOString();
+    const patch = {
+      status: newStatus,
+      completion_time: newStatus === 'COMPLETED' ? now : null,
+      updated_at: now
+    };
+    tx.update(cmRef, patch);
+    return { ...existing, ...patch };
+  });
+}
+
 async function deleteCommitment(userId, commitmentId) {
   const db = getDb();
   const uid = normalizeOwnerId(userId);
@@ -1790,5 +1859,6 @@ module.exports = {
   listCommitments,
   createCommitment,
   updateCommitment,
+  toggleCommitmentComplete,
   deleteCommitment
 };

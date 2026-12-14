@@ -29,7 +29,9 @@ const {
 const {
   COOKIE_NAME,
   getSecret,
-  requireAuth
+  requireAuth,
+  primeUserAuthCache,
+  invalidateUserAuthCache
 } = require('../middleware/authMiddleware');
 const { sendBrevoEmail, buildOtpEmailTemplate } = require('../lib/brevo');
 
@@ -80,6 +82,17 @@ function getSessionCookieOptions(req) {
     path: '/',
     maxAge: 14 * 24 * 60 * 60 * 1000
   };
+}
+
+function applyNoStoreHeaders(res) {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.set('Pragma', 'no-cache');
+}
+
+function issueSessionCookie(res, req, tokenPayload) {
+  const token = jwt.sign(tokenPayload, getSecret(), { expiresIn: '14d' });
+  applyNoStoreHeaders(res);
+  res.cookie(COOKIE_NAME, token, getSessionCookieOptions(req));
 }
 
 function getClearCookieOptions(req) {
@@ -153,8 +166,8 @@ router.post('/register', async (req, res) => {
       role: 'owner'
     };
 
-    const token = jwt.sign(tokenPayload, getSecret(), { expiresIn: '14d' });
-    res.cookie(COOKIE_NAME, token, getSessionCookieOptions(req));
+    issueSessionCookie(res, req, tokenPayload);
+    primeUserAuthCache({ ...tokenPayload, is_demo_account: false });
 
     return res.status(201).json({
       message: 'Registered and logged in successfully',
@@ -213,8 +226,8 @@ router.post('/login', async (req, res) => {
       role: user.role || (user.is_demo_account ? 'demo' : 'owner')
     };
 
-    const token = jwt.sign(tokenPayload, getSecret(), { expiresIn: '14d' });
-    res.cookie(COOKIE_NAME, token, getSessionCookieOptions(req));
+    issueSessionCookie(res, req, tokenPayload);
+    primeUserAuthCache(user);
 
     return res.status(200).json({
       message: 'Logged in successfully',
@@ -231,6 +244,7 @@ router.post('/login', async (req, res) => {
 // ======================================================
 router.post('/logout', (req, res) => {
   try {
+    applyNoStoreHeaders(res);
     res.clearCookie(COOKIE_NAME, getClearCookieOptions(req));
     return res.status(200).json({ message: 'Logged out successfully' });
   } catch {
@@ -293,6 +307,11 @@ async function handleChangePassword(req, res) {
           // Ignore
         }
       }
+      invalidateUserAuthCache(userId);
+    }
+
+    if (isFirestoreActive()) {
+      invalidateUserAuthCache(userId);
     }
 
     const tokenPayload = {
@@ -302,8 +321,8 @@ async function handleChangePassword(req, res) {
       role: req.user.role || 'owner'
     };
 
-    const token = jwt.sign(tokenPayload, getSecret(), { expiresIn: '14d' });
-    res.cookie(COOKIE_NAME, token, getSessionCookieOptions(req));
+    issueSessionCookie(res, req, tokenPayload);
+    primeUserAuthCache(req.user);
 
     return res.status(200).json({
       message: 'Password updated successfully!',
@@ -494,6 +513,7 @@ router.post('/reset-password', async (req, res) => {
         [passwordHash, passwordHash, resetRecord.user_id]
       );
       await pool.query('UPDATE password_resets SET used = 1 WHERE id = ?', [resetRecord.id]);
+      invalidateUserAuthCache(resetRecord.user_id);
     }
 
     return res.status(200).json({

@@ -8,7 +8,7 @@ const { analyzeTemporalTransitions, saveContactHistoryTransitions } = require('.
 const { PARSER_VERSION } = require('../lib/intelligence');
 const { buildNarrative } = require('../lib/narrative');
 const { isFirestoreActive } = require('../src/services/dbEngine');
-const { listContacts } = require('../src/services/firestore/firestoreService');
+const { listAllContacts, listContacts } = require('../src/services/firestore/firestoreService');
 const firestoreTellService = require('../src/services/firestore/firestoreTellService');
 
 /**
@@ -48,49 +48,44 @@ router.post('/analyze', requireAuth, async (req, res) => {
     const useFirestore = isFirestoreActive();
     const pool = useFirestore ? null : getPool();
 
-    // 1. Create Input Event
-    let inputEventId;
-    if (useFirestore) {
-      const ev = await firestoreTellService.createInputEvent(userId, {
-        raw_content: raw_content.trim(),
-        event_time_hint: event_time_hint || null,
-        parser_version: PARSER_VERSION
-      });
-      inputEventId = ev.id;
-    } else {
-      const [eventRes] = await pool.query(
-        `INSERT INTO input_events (owner_user_id, input_type, raw_content, capture_time, event_time_hint, processing_status, parser_version)
-         VALUES (?, 'text', ?, NOW(), ?, 'PROCESSING', ?)`,
-        [userId, raw_content.trim(), event_time_hint || null, PARSER_VERSION]
-      );
-      inputEventId = eventRes.insertId;
-    }
-
+    // Run input event capture, AI extraction, and existing contacts scan concurrently
     sendProgress('AI_EXTRACTING', 28, 'Polishing memory & analyzing facts...');
 
-    // 2. Extract & Validate Candidate Facts (via AI Adapter & Strict CandidateFactSet Schema Validator)
-    const extraction = await extractCandidateFactsWithAdapter(raw_content, {
+    const createEventPromise = useFirestore
+      ? firestoreTellService.createInputEvent(userId, {
+          raw_content: raw_content.trim(),
+          event_time_hint: event_time_hint || null,
+          parser_version: PARSER_VERSION
+        }).then((ev) => ev.id)
+      : pool.query(
+          `INSERT INTO input_events (owner_user_id, input_type, raw_content, capture_time, event_time_hint, processing_status, parser_version)
+           VALUES (?, 'text', ?, NOW(), ?, 'PROCESSING', ?)`,
+          [userId, raw_content.trim(), event_time_hint || null, PARSER_VERSION]
+        ).then(([eventRes]) => eventRes.insertId);
+
+    const extractionPromise = extractCandidateFactsWithAdapter(raw_content, {
       userId,
       correlationId: req.correlationId,
       userRegion: req.user ? req.user.phone_region : null,
       onProgress: (p, msg) => sendProgress('AI_EXTRACTING', p, msg)
     });
 
-    sendProgress('SCHEMA_VALIDATED', 64, 'Candidate facts extracted & schema validated');
+    const fetchContactsPromise = useFirestore
+      ? listAllContacts(userId)
+      : pool.query(
+          `SELECT id, first_name, middle_name, last_name, nickname, company_name, job_title, primary_email, primary_phone, mobile_phone, introduced_by_name, how_we_met_notes
+           FROM contacts WHERE owner_user_id = ?`,
+          [userId]
+        ).then(([rows]) => rows);
 
-    // 3. Fetch User's existing contacts for identity resolution
+    const [inputEventId, extraction, existingContacts] = await Promise.all([
+      createEventPromise,
+      extractionPromise,
+      fetchContactsPromise
+    ]);
+
+    sendProgress('SCHEMA_VALIDATED', 64, 'Candidate facts extracted & schema validated');
     sendProgress('FETCHING_CONTACTS', 72, 'Scanning existing contacts...');
-    let existingContacts = [];
-    if (useFirestore) {
-      existingContacts = await listContacts(userId);
-    } else {
-      const [rows] = await pool.query(
-        `SELECT id, first_name, middle_name, last_name, nickname, company_name, job_title, primary_email, primary_phone, mobile_phone, introduced_by_name, how_we_met_notes
-         FROM contacts WHERE owner_user_id = ?`,
-        [userId]
-      );
-      existingContacts = rows;
-    }
 
     // 4. Analyze Temporal Transitions (e.g. "John left IBM and joined Amazon")
     sendProgress('TEMPORAL_ANALYSIS', 80, 'Analyzing temporal career transitions...');
@@ -128,11 +123,13 @@ router.post('/analyze', requireAuth, async (req, res) => {
       );
     }
 
-    // 7. Build structured review items
+    // 7. Build structured review items (reuse already-fetched contact in Firestore mode!)
     let matchedContact = null;
     if (identityRes.matchedContactId) {
       if (useFirestore) {
-        matchedContact = await firestoreTellService.getContactForUser(userId, identityRes.matchedContactId);
+        matchedContact =
+          existingContacts.find((c) => String(c.id) === String(identityRes.matchedContactId)) ||
+          (await firestoreTellService.getContactForUser(userId, identityRes.matchedContactId));
       } else {
         const [matchedRows] = await pool.query(
           `SELECT id, first_name, middle_name, last_name, nickname, company_name, job_title, primary_email, primary_phone, mobile_phone

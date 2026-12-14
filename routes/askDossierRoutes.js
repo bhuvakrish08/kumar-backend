@@ -12,7 +12,7 @@ const {
   retrieveGeneralSearch
 } = require('../lib/askRetrievalServices');
 const { isFirestoreActive } = require('../src/services/dbEngine');
-const { listContacts } = require('../src/services/firestore/firestoreService');
+const { listAllContacts, listContacts } = require('../src/services/firestore/firestoreService');
 const {
   retrieveContactDetailsFirestore,
   retrieveCommitmentsFirestore,
@@ -42,7 +42,7 @@ router.post('/', requireAuth, async (req, res) => {
     let pool = null;
 
     if (useFirestore) {
-      contactRows = await listContacts(userId);
+      contactRows = await listAllContacts(userId);
     } else {
       pool = getPool();
       const [rows] = await pool.query(
@@ -57,31 +57,32 @@ router.post('/', requireAuth, async (req, res) => {
     const askIntent = interpretAskQuery(q, contactRows);
     let retrievalResult = null;
 
+    const askOptions = { preloadedContacts: contactRows };
     if (useFirestore) {
       switch (askIntent.intent) {
         case 'CONTACT_DETAIL':
-          retrievalResult = await retrieveContactDetailsFirestore(userId, askIntent, q);
+          retrievalResult = await retrieveContactDetailsFirestore(userId, askIntent, q, askOptions);
           break;
         case 'COMMITMENT_SEARCH':
-          retrievalResult = await retrieveCommitmentsFirestore(userId, askIntent, q);
+          retrievalResult = await retrieveCommitmentsFirestore(userId, askIntent, q, askOptions);
           break;
         case 'RELATIONSHIP_LOOKUP':
-          retrievalResult = await retrieveRelationshipsFirestore(userId, askIntent, q);
+          retrievalResult = await retrieveRelationshipsFirestore(userId, askIntent, q, askOptions);
           break;
         case 'ORGANIZATION_LOOKUP':
-          retrievalResult = await retrieveOrganizationContextFirestore(userId, askIntent, q);
+          retrievalResult = await retrieveOrganizationContextFirestore(userId, askIntent, q, askOptions);
           break;
         case 'TOPIC_SEARCH':
-          retrievalResult = await retrieveTopicContextFirestore(userId, askIntent, q);
+          retrievalResult = await retrieveTopicContextFirestore(userId, askIntent, q, askOptions);
           break;
         case 'GENERAL_PERSON_SEARCH':
         default:
-          retrievalResult = await retrieveGeneralSearchFirestore(userId, askIntent, q);
+          retrievalResult = await retrieveGeneralSearchFirestore(userId, askIntent, q, askOptions);
           break;
       }
 
       if (!retrievalResult || !retrievalResult.answer || (retrievalResult.primary_contact === null && (!retrievalResult.commitments || retrievalResult.commitments.length === 0))) {
-        const fallbackResult = await retrieveGeneralSearchFirestore(userId, askIntent, q);
+        const fallbackResult = await retrieveGeneralSearchFirestore(userId, askIntent, q, askOptions);
         if (fallbackResult && fallbackResult.primary_contact) {
           retrievalResult = fallbackResult;
         }

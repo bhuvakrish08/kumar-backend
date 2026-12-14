@@ -24,6 +24,7 @@ const demoRoutes = require('./routes/demoRoutes');
 
 const { getUploadDir } = require('./lib/uploadConfig');
 const { correlationMiddleware } = require('./middleware/correlationMiddleware');
+const { compressionMiddleware } = require('./middleware/compressionMiddleware');
 const { isKeyConfigured } = require('./lib/geminiAdapter');
 const { getFirebaseStatus } = require('./config/firebase');
 const { getDbEngine, checkActiveDbHealth } = require('./src/services/dbEngine');
@@ -32,8 +33,13 @@ const app = express();
 const PORT = Number(process.env.PORT || 8080);
 const HOST = '0.0.0.0';
 
+app.disable('x-powered-by');
+
 // Trust reverse proxy (Cloud Run, Firebase App Hosting, Nginx, Cloudflare SSL termination)
 app.set('trust proxy', 1);
+
+// Compress eligible JSON/text responses for fast payload delivery
+app.use(compressionMiddleware);
 
 // Correlation ID & Cloud Logging telemetry middleware
 app.use(correlationMiddleware);
@@ -158,10 +164,17 @@ app.use((err, req, res, next) => {
 // Start HTTP Server only when executed directly (allows unit/supertest imports cleanly)
 let server = null;
 if (require.main === module) {
+  // Non-blocking background DB warm-up to eliminate cold first-request latency
+  checkActiveDbHealth().catch(() => {});
+
   server = app.listen(PORT, HOST, () => {
     console.log(`🚀 Dossier Express Backend listening on http://${HOST}:${PORT} (engine: ${getDbEngine()})`);
     console.log(`📍 Health check available at http://${HOST}:${PORT}/health`);
   });
+
+  // Cloud Run / Envoy persistent connection reuse (> 60s LB idle timeout)
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
 
   // Graceful Shutdown for Google Cloud Run (SIGTERM / SIGINT)
   const shutdown = (signal) => {

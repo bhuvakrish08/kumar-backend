@@ -11,6 +11,37 @@ const { isFirestoreActive } = require('../src/services/dbEngine');
 const { getUserById } = require('../src/services/firestore/firestoreService');
 
 const COOKIE_NAME = 'dossier_session';
+const USER_CACHE_TTL_MS = Number(process.env.AUTH_USER_CACHE_TTL_MS || 30000);
+const USER_CACHE_MAX_SIZE = 1000;
+
+const userCache = new Map(); // userId -> { user, expiresAt }
+const inFlightUserFetches = new Map(); // userId -> Promise<user|null>
+
+function invalidateUserAuthCache(userId) {
+  if (userId === undefined || userId === null) return;
+  const key = String(userId);
+  userCache.delete(key);
+  inFlightUserFetches.delete(key);
+}
+
+function clearUserAuthCache() {
+  userCache.clear();
+  inFlightUserFetches.clear();
+}
+
+function setCachedUser(key, user) {
+  if (!user || USER_CACHE_TTL_MS <= 0) return;
+  if (userCache.size >= USER_CACHE_MAX_SIZE) {
+    const oldestKey = userCache.keys().next().value;
+    if (oldestKey !== undefined) userCache.delete(oldestKey);
+  }
+  userCache.set(key, { user, expiresAt: Date.now() + USER_CACHE_TTL_MS });
+}
+
+function primeUserAuthCache(user) {
+  if (!user || user.id === undefined || user.id === null) return;
+  setCachedUser(String(user.id), user);
+}
 
 function getSecret() {
   if (!process.env.SESSION_SECRET) {
@@ -20,15 +51,45 @@ function getSecret() {
 }
 
 async function fetchUserById(userId) {
-  if (isFirestoreActive()) {
-    return getUserById(userId);
+  const key = String(userId);
+  const now = Date.now();
+  const cached = USER_CACHE_TTL_MS > 0 ? userCache.get(key) : null;
+  if (cached && cached.expiresAt > now) {
+    return cached.user;
   }
-  const pool = getPool();
-  const [userRows] = await pool.query('SELECT * FROM users WHERE id = ? LIMIT 1', [userId]);
-  return userRows && userRows.length > 0 ? userRows[0] : null;
+  if (cached) userCache.delete(key);
+
+  if (inFlightUserFetches.has(key)) {
+    return inFlightUserFetches.get(key);
+  }
+
+  const fetchPromise = (async () => {
+    try {
+      let user = null;
+      if (isFirestoreActive()) {
+        user = await getUserById(userId);
+      } else {
+        const pool = getPool();
+        const [userRows] = await pool.query('SELECT * FROM users WHERE id = ? LIMIT 1', [userId]);
+        user = userRows && userRows.length > 0 ? userRows[0] : null;
+      }
+      if (user) {
+        setCachedUser(key, user);
+      }
+      return user;
+    } finally {
+      inFlightUserFetches.delete(key);
+    }
+  })();
+
+  inFlightUserFetches.set(key, fetchPromise);
+  return fetchPromise;
 }
 
 async function requireAuth(req, res, next) {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.set('Pragma', 'no-cache');
+
   let token;
   try {
     token = req.cookies ? req.cookies[COOKIE_NAME] : null;
@@ -107,5 +168,8 @@ module.exports = {
   getSecret,
   requireAuth,
   optionalAuth,
-  requireRole
+  requireRole,
+  primeUserAuthCache,
+  invalidateUserAuthCache,
+  clearUserAuthCache
 };
