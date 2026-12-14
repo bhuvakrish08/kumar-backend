@@ -425,6 +425,8 @@ async function createUser({ username, name, full_name, email, mobile_no, passwor
       phone_region: phone_region || null,
       is_demo_account: Boolean(is_demo_account),
       role: is_demo_account ? 'demo' : 'owner',
+      permissions: [],
+      status: 'active',
       isActive: true,
       created_at: now,
       updated_at: now
@@ -472,9 +474,47 @@ async function updateUserFields(userId, fields) {
     const { invalidateUserAuthCache } = require('../../../middleware/authMiddleware');
     invalidateUserAuthCache(uid);
     invalidateUserAuthCache(targetRef.id);
+    if (snap.data().firebase_uid) {
+      invalidateUserAuthCache(snap.data().firebase_uid);
+    }
   } catch {
     // Optional cache invalidation
   }
+  return { id: snap.data().id !== undefined ? snap.data().id : snap.id, ...updateData };
+}
+
+/**
+ * Atomically binds an existing Firestore user document to a Firebase Authentication UID,
+ * refusing to overwrite if already bound to a different UID.
+ */
+async function linkUserFirebaseUid(userId, firebaseUid) {
+  const uid = parseDocId(userId);
+  const fbUid = String(firebaseUid || '').trim();
+  if (!uid || !fbUid) {
+    throw new Error('Both userId and firebaseUid are required to link Firebase Authentication UID');
+  }
+  const db = getDb();
+  return db.runTransaction(async (tx) => {
+    const userRef = db.collection('users').doc(uid);
+    const snap = await tx.get(userRef);
+    if (!snap.exists || isSchemaSampleDoc(snap)) {
+      const err = new Error(`User ${uid} not found`);
+      err.statusCode = 404;
+      throw err;
+    }
+    const existingFbUid = snap.data().firebase_uid;
+    if (existingFbUid && existingFbUid !== fbUid) {
+      const err = new Error(`Conflict: user ${uid} is already mapped to a different firebase_uid`);
+      err.statusCode = 409;
+      throw err;
+    }
+    if (existingFbUid === fbUid) {
+      return { id: snap.data().id || uid, firebase_uid: fbUid, alreadyLinked: true };
+    }
+    const now = new Date().toISOString();
+    tx.update(userRef, { firebase_uid: fbUid, updated_at: now });
+    return { id: snap.data().id || uid, firebase_uid: fbUid, alreadyLinked: false };
+  });
 }
 
 async function createPasswordReset({ user_id, email, otp, expires_at }) {
@@ -1835,6 +1875,7 @@ module.exports = {
   getUserByEmail,
   createUser,
   updateUserFields,
+  linkUserFirebaseUid,
   createPasswordReset,
   getLatestPasswordReset,
   markPasswordResetUsed,

@@ -4,7 +4,7 @@ process.env.AI_PROVIDER = 'rule-engine';
 const http = require('http');
 const express = require('express');
 const { getPool } = require('./db');
-const { getDb } = require('./config/firebase');
+const { getDb, getFirebaseAuth } = require('./config/firebase');
 const { getDbEngine } = require('./src/services/dbEngine');
 const {
   getUserByUsernameOrEmail,
@@ -19,8 +19,6 @@ const {
   listCommitments,
   createCommitment
 } = require('./src/services/firestore/firestoreService');
-const bcrypt = require('bcryptjs');
-const cookieParser = require('cookie-parser');
 
 const authRoutes = require('./routes/authRoutes');
 const contactRoutes = require('./routes/contactRoutes');
@@ -50,7 +48,6 @@ const { runSprint3A1SecurityEval } = require('./eval/run_sprint3a1_security_eval
 // Create test application
 const app = express();
 app.use(express.json());
-app.use(cookieParser());
 
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/contacts', contactRoutes);
@@ -159,17 +156,17 @@ function assertNoBodyTokens(body, label) {
   }
 }
 
-async function ensureTestUser(activeEngine, pool, { username, email, passwordHash }) {
+async function ensureTestUser(activeEngine, pool, { username, email, firebaseUid }) {
   if (activeEngine === 'firestore') {
     const existing = await getUserByUsernameOrEmail(username);
     if (existing) {
       await updateUserFields(existing.id, {
-        password: passwordHash,
-        password_hash: passwordHash,
         email: email.toLowerCase(),
         email_lower: email.toLowerCase(),
+        firebase_uid: firebaseUid,
         is_demo_account: false,
-        role: 'owner'
+        role: 'owner',
+        isActive: true
       });
       return existing.id;
     }
@@ -178,15 +175,16 @@ async function ensureTestUser(activeEngine, pool, { username, email, passwordHas
       name: username,
       full_name: username,
       email,
-      password_hash: passwordHash,
+      password_hash: null,
+      firebase_uid: firebaseUid,
       is_demo_account: false
     });
     return created.id;
   }
 
   await pool.query(
-    'INSERT INTO users (username, password, password_hash, email, is_demo_account) VALUES (?, ?, ?, ?, FALSE) ON DUPLICATE KEY UPDATE password = ?, password_hash = ?, is_demo_account = FALSE',
-    [username, passwordHash, passwordHash, email, passwordHash, passwordHash]
+    'INSERT INTO users (username, email, firebase_uid, is_demo_account) VALUES (?, ?, ?, FALSE) ON DUPLICATE KEY UPDATE email = ?, firebase_uid = ?, is_demo_account = FALSE',
+    [username, email, firebaseUid, email, firebaseUid]
   );
   const [[row]] = await pool.query('SELECT id FROM users WHERE username = ? LIMIT 1', [username]);
   return row.id;
@@ -236,126 +234,90 @@ async function cleanupSyntheticFirestoreOwner(ownerId, { deleteUserDoc = false }
 }
 
 async function runTests() {
-  console.log('🧪 Starting Dossier Sprint 1 & Sprint 2 Automated Verification Suite...\n');
+  console.log('🧪 Starting Dossier Automated Verification Suite (Firebase Auth Mode)...\n');
 
-  // Set test SESSION_SECRET if missing & force deterministic AI rule-engine
-  process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-session-secret-key-1234567890';
   process.env.AI_PROVIDER = process.env.AI_PROVIDER || 'rule-engine';
 
   const activeEngine = getDbEngine();
   console.log(`[Test Suite] Active DB Engine: ${activeEngine}${AUTH_ONLY ? ' (auth-only mode)' : ''}`);
 
   const pool = activeEngine === 'mysql' ? getPool() : null;
-  const cookieName = 'dossier_session';
 
-  // Ensure isolated test users exist in the SAME database engine that authRoutes reads from
-  const userAPass = 'TestSuiteSecPass1!';
-  const userBPass = 'TestSuiteSecPass2!';
-  const hashA = await bcrypt.hash(userAPass, 10);
-  const hashB = await bcrypt.hash(userBPass, 10);
+  const fbUidA = 'ts_firebase_uid_user_a';
+  const fbUidB = 'ts_firebase_uid_user_b';
+  const regUnique = `reguser_${Date.now()}`;
+  const fbUidReg = `ts_firebase_uid_${regUnique}`;
 
   const userAId = await ensureTestUser(activeEngine, pool, {
     username: 'test_suite_user_a',
     email: 'ts_user_a@example.com',
-    passwordHash: hashA
+    firebaseUid: fbUidA
   });
   const userBId = await ensureTestUser(activeEngine, pool, {
     username: 'test_suite_user_b',
     email: 'ts_user_b@example.com',
-    passwordHash: hashB
+    firebaseUid: fbUidB
   });
   console.log(`[Test Suite] Seeded isolated User A (${userAId}) & User B (${userBId}) in ${activeEngine}.`);
+
+  // Stub verifyIdToken on singleton Firebase Auth instance for isolated synthetic tokens
+  const fbAuth = getFirebaseAuth();
+  const originalVerifyIdToken = fbAuth.verifyIdToken.bind(fbAuth);
+  fbAuth.verifyIdToken = async (token, checkRevoked) => {
+    if (token === 'ts_token_a') return { uid: fbUidA, email: 'ts_user_a@example.com' };
+    if (token === 'ts_token_b') return { uid: fbUidB, email: 'ts_user_b@example.com' };
+    if (token === 'ts_token_reg') return { uid: fbUidReg, email: `${regUnique}@example.com` };
+    if (token === 'ts_token_invalid') {
+      const err = new Error('Invalid Firebase ID token');
+      err.code = 'auth/argument-error';
+      throw err;
+    }
+    return originalVerifyIdToken(token, checkRevoked);
+  };
 
   const server = app.listen(0);
   let registeredTempUserId = null;
 
   try {
     // ---------------------------------------------------------------
-    // TEST 1: Password Minimum Length Policy Enforcement
+    // TEST 1: Missing Bearer Token on /register and /me Rejected (401)
     // ---------------------------------------------------------------
-    console.log('1️⃣ Testing Password Minimum Length (<10 chars rejected)...');
-    const shortPassRes = await request(server, 'POST', '/api/v1/auth/register', {}, {
+    console.log('1️⃣ Testing Missing Firebase Bearer Token Rejection (401)...');
+    const unauthReg = await request(server, 'POST', '/api/v1/auth/register', {}, {
       username: 'shortuser',
-      password: '123',
-      email: 'shortuser@example.com',
       mobile_no: '9999999999'
     });
-
-    if (shortPassRes.statusCode !== 400 || !JSON.stringify(shortPassRes.body).includes('10 characters')) {
-      throw new Error(`FAILED: Short password was not rejected properly! Got: ${formatSafeResponseDiag(shortPassRes)}`);
+    if (unauthReg.statusCode !== 401) {
+      throw new Error(`FAILED: Unauthenticated /register was not rejected! Got: ${formatSafeResponseDiag(unauthReg)}`);
     }
-    console.log('   ✅ Registration rejected short password <10 chars.');
+    console.log('   ✅ Unauthenticated /auth/register rejected with HTTP 401.');
 
     // ---------------------------------------------------------------
-    // TEST 2: Registration with Valid Password (HttpOnly Cookie)
+    // TEST 2: Registration Onboarding with Verified Firebase ID Token
     // ---------------------------------------------------------------
-    console.log('2️⃣ Testing Registration with valid 10+ char password...');
-    const uniqueUser = `reguser_${Date.now()}`;
-    const regRes = await request(server, 'POST', '/api/v1/auth/register', {}, {
-      username: uniqueUser,
-      password: 'ValidTestRegPass1!',
-      email: `${uniqueUser}@example.com`,
-      mobile_no: '9999999999'
+    console.log('2️⃣ Testing Profile Onboarding (/api/v1/auth/register) with Firebase Bearer Token...');
+    const regRes = await request(server, 'POST', '/api/v1/auth/register', { Authorization: 'Bearer ts_token_reg' }, {
+      username: regUnique,
+      mobile_no: '9999999999',
+      role: 'superadmin' // Must be ignored by backend!
     });
 
     if (regRes.statusCode !== 201) {
       throw new Error(`Registration failed (${activeEngine}): ${formatSafeResponseDiag(regRes)}`);
     }
     registeredTempUserId = regRes.body?.user?.id || null;
-    const regCookieDetails = extractCookieDetails(regRes.cookies, cookieName);
-    if (!regCookieDetails || !regCookieDetails.value) {
-      throw new Error(`Registration did not set ${cookieName} cookie! (${formatSafeResponseDiag(regRes)})`);
-    }
-    if (!regCookieDetails.httpOnly) {
-      throw new Error(`Security Violation: Registration cookie ${cookieName} is missing HttpOnly flag!`);
+    if (regRes.body?.user?.role !== 'owner') {
+      throw new Error(`Security Violation: Client-supplied role was not ignored! Got: ${regRes.body?.user?.role}`);
     }
     assertNoBodyTokens(regRes.body, 'Registration');
-    console.log('   ✅ User registered successfully with HttpOnly session cookie and no JWT in response body.');
+    console.log('   ✅ Profile onboarded cleanly with trusted role=owner and zero custom tokens.');
 
     // ---------------------------------------------------------------
-    // TEST 3: Authenticate User A and User B
+    // TEST 3: Authenticate User A and User B via Firebase Bearer Tokens
     // ---------------------------------------------------------------
-    console.log('3️⃣ Testing Authentication for User A (test_suite_user_a) & User B (test_suite_user_b)...');
-    const loginA = await request(server, 'POST', '/api/v1/auth/login', {}, { username: 'test_suite_user_a', password: userAPass });
-    const loginB = await request(server, 'POST', '/api/v1/auth/login', {}, { username: 'test_suite_user_b', password: userBPass });
-
-    if (loginA.statusCode !== 200) {
-      throw new Error(`Login failed for User A in ${activeEngine} mode: ${formatSafeResponseDiag(loginA)}`);
-    }
-    if (loginB.statusCode !== 200) {
-      throw new Error(`Login failed for User B in ${activeEngine} mode: ${formatSafeResponseDiag(loginB)}`);
-    }
-
-    assertNoBodyTokens(loginA.body, 'Login User A');
-    assertNoBodyTokens(loginB.body, 'Login User B');
-
-    const cookieDetailsA = extractCookieDetails(loginA.cookies, cookieName);
-    const cookieDetailsB = extractCookieDetails(loginB.cookies, cookieName);
-
-    if (!cookieDetailsA || !cookieDetailsA.value || !cookieDetailsA.httpOnly) {
-      throw new Error(`Login failed to return HttpOnly ${cookieName} cookie for User A (${formatSafeResponseDiag(loginA)})`);
-    }
-    if (!cookieDetailsB || !cookieDetailsB.value || !cookieDetailsB.httpOnly) {
-      throw new Error(`Login failed to return HttpOnly ${cookieName} cookie for User B (${formatSafeResponseDiag(loginB)})`);
-    }
-
-    for (const [label, details] of [['User A', cookieDetailsA], ['User B', cookieDetailsB]]) {
-      if (
-        details.httpOnly !== regCookieDetails.httpOnly ||
-        details.path !== regCookieDetails.path ||
-        details.sameSite !== regCookieDetails.sameSite ||
-        details.secure !== regCookieDetails.secure
-      ) {
-        throw new Error(
-          `Cookie attribute mismatch for ${label}: login=${JSON.stringify({ ...details, value: '[REDACTED]' })} vs register=${JSON.stringify({ ...regCookieDetails, value: '[REDACTED]' })}`
-        );
-      }
-    }
-
-    const cookieA = cookieDetailsA.value;
-    const cookieB = cookieDetailsB.value;
-    const headersA = { Cookie: `${cookieName}=${cookieA}` };
-    const headersB = { Cookie: `${cookieName}=${cookieB}` };
+    console.log('3️⃣ Testing Firebase Bearer Authentication Isolation for User A & User B...');
+    const headersA = { Authorization: 'Bearer ts_token_a' };
+    const headersB = { Authorization: 'Bearer ts_token_b' };
 
     const meA = await request(server, 'GET', '/api/v1/auth/me', headersA);
     const meB = await request(server, 'GET', '/api/v1/auth/me', headersB);
@@ -365,59 +327,42 @@ async function runTests() {
     if (meB.statusCode !== 200 || String(meB.body?.user?.id) !== String(userBId) || meB.body?.user?.username !== 'test_suite_user_b') {
       throw new Error(`User B /auth/me verification failed: ${formatSafeResponseDiag(meB)}`);
     }
-    console.log('   ✅ User A & User B returned HTTP 200, matching HttpOnly dossier_session cookies, zero body tokens, and verified /auth/me isolation.');
+    console.log('   ✅ User A & User B verified /api/v1/auth/me cleanly via Firebase Bearer tokens.');
 
     // ---------------------------------------------------------------
-    // TEST 4: Reject Authorization Bearer Header
+    // TEST 4: Reject Legacy Cookie & Invalid Bearer Token
     // ---------------------------------------------------------------
-    console.log('4️⃣ Testing Absence of Bearer Header Auth (HttpOnly Cookie ONLY)...');
-    const bearerRes = await request(server, 'GET', '/api/v1/contacts', { Authorization: `Bearer ${cookieA}` });
-    if (bearerRes.statusCode !== 401) {
-      throw new Error(`Security Violation: Server accepted Bearer header auth! (${formatSafeResponseDiag(bearerRes)})`);
+    console.log('4️⃣ Testing Rejection of Legacy Cookies and Invalid Bearer Tokens...');
+    const legacyCookieRes = await request(server, 'GET', '/api/v1/contacts', { Cookie: 'dossier_session=legacy.jwt.cookie' });
+    if (legacyCookieRes.statusCode !== 401) {
+      throw new Error(`Security Violation: Server accepted legacy cookie auth! (${formatSafeResponseDiag(legacyCookieRes)})`);
     }
-    console.log('   ✅ Authorization Bearer header rejected. Server requires HttpOnly session cookie.');
+    const invalidBearerRes = await request(server, 'GET', '/api/v1/contacts', { Authorization: 'Bearer ts_token_invalid' });
+    if (invalidBearerRes.statusCode !== 401) {
+      throw new Error(`Security Violation: Server accepted invalid Bearer token! (${formatSafeResponseDiag(invalidBearerRes)})`);
+    }
+    console.log('   ✅ Legacy cookies & invalid Bearer tokens rejected with HTTP 401.');
 
     // ---------------------------------------------------------------
-    // TEST 5: Invalid Password & Unknown User Rejection + Logout Isolation
+    // TEST 5: Logout Endpoint Clears Server Auth Cache & Preserves User B
     // ---------------------------------------------------------------
-    console.log('5️⃣ Testing Invalid Password / Unknown User Rejection (401 + No Cookie) & Logout...');
-    const badLogin = await request(server, 'POST', '/api/v1/auth/login', {}, { username: 'test_suite_user_a', password: 'wrongpassword' });
-    if (badLogin.statusCode !== 401) {
-      throw new Error(`Server allowed or mis-handled invalid password login! (${formatSafeResponseDiag(badLogin)})`);
-    }
-    if (extractCookieDetails(badLogin.cookies, cookieName)) {
-      throw new Error('Security Violation: Server set dossier_session cookie on invalid password login!');
-    }
-
-    const unknownLogin = await request(server, 'POST', '/api/v1/auth/login', {}, { username: 'nonexistent_user_xyz_999', password: 'wrongpassword' });
-    if (unknownLogin.statusCode !== 401) {
-      throw new Error(`Unexpected status on unknown user login: ${formatSafeResponseDiag(unknownLogin)}`);
-    }
-    if (extractCookieDetails(unknownLogin.cookies, cookieName)) {
-      throw new Error('Security Violation: Server set dossier_session cookie on unknown user login!');
-    }
-
-    // Verify logout clears session cookie for User A while User B remains independently authenticated
-    const logoutRes = await request(server, 'POST', '/api/v1/auth/logout', headersA);
+    console.log('5️⃣ Testing Logout Cache Clear Endpoint...');
+    const logoutRes = await request(server, 'POST', '/api/v1/auth/logout', headersA, { revokeSessions: false });
     if (logoutRes.statusCode !== 200) {
       throw new Error(`Logout failed: ${formatSafeResponseDiag(logoutRes)}`);
     }
-    const clearedCookie = extractCookieDetails(logoutRes.cookies, cookieName);
-    if (!clearedCookie || (clearedCookie.value && clearedCookie.value.length > 0)) {
-      throw new Error(`Logout did not clear ${cookieName} cookie value!`);
-    }
-    const noCookieMe = await request(server, 'GET', '/api/v1/auth/me', {});
-    if (noCookieMe.statusCode !== 401) {
-      throw new Error(`Unauthenticated /auth/me should return 401, got ${formatSafeResponseDiag(noCookieMe)}`);
+    const noHeaderMe = await request(server, 'GET', '/api/v1/auth/me', {});
+    if (noHeaderMe.statusCode !== 401) {
+      throw new Error(`Unauthenticated /auth/me should return 401, got ${formatSafeResponseDiag(noHeaderMe)}`);
     }
     const stillValidB = await request(server, 'GET', '/api/v1/auth/me', headersB);
     if (stillValidB.statusCode !== 200 || String(stillValidB.body?.user?.id) !== String(userBId)) {
       throw new Error(`User B session broke after User A logout: ${formatSafeResponseDiag(stillValidB)}`);
     }
-    console.log('   ✅ Invalid credentials returned HTTP 401 with no cookie; logout cleared cookie while preserving independent User B session.');
+    console.log('   ✅ Logout endpoint & independent User B verification passed.');
 
     if (AUTH_ONLY) {
-      console.log(`\n🎉 LOGIN & AUTH VERIFICATION PASSED (${activeEngine} mode, Tests 1-5 + cookie/logout/isolation checks)! 🎉\n`);
+      console.log(`\n🎉 FIREBASE AUTH VERIFICATION PASSED (${activeEngine} mode, Tests 1-5)! 🎉\n`);
       return;
     }
 
@@ -701,10 +646,10 @@ async function runTests() {
     // ---------------------------------------------------------------
     console.log('1️⃣4️⃣ Testing No Secrets Leak in Responses...');
     const resString = JSON.stringify(q1.body) + JSON.stringify(analyzeRes.body);
-    if (resString.includes('SESSION_SECRET') || resString.includes(process.env.SESSION_SECRET)) {
-      throw new Error('Security Violation: SESSION_SECRET leaked in response payload!');
+    if (resString.includes('GEMINI_API_KEY') || (process.env.GEMINI_API_KEY && resString.includes(process.env.GEMINI_API_KEY))) {
+      throw new Error('Security Violation: GEMINI_API_KEY leaked in response payload!');
     }
-    console.log('   ✅ Verified no API keys, SESSION_SECRET, or internal prompts are exposed.');
+    console.log('   ✅ Verified no API keys or internal prompts are exposed.');
 
     // ---------------------------------------------------------------
     // TEST 15: Safe International Phone Normalization Suite (10 Required Cases)
@@ -957,6 +902,7 @@ async function runTests() {
         console.warn('[Test Suite] Non-fatal synthetic cleanup warning:', cleanupErr.message);
       }
     }
+    fbAuth.verifyIdToken = originalVerifyIdToken;
     server.close();
   }
 }

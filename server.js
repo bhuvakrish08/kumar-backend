@@ -1,15 +1,6 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const cookieParser = require('cookie-parser');
-
-// Validate mandatory environment variables at startup
-if (!process.env.SESSION_SECRET) {
-  console.error('FATAL CONFIGURATION ERROR: SESSION_SECRET environment variable is missing!');
-  if (require.main === module) {
-    process.exit(1);
-  }
-}
 
 const authRoutes = require('./routes/authRoutes');
 const contactRoutes = require('./routes/contactRoutes');
@@ -49,8 +40,8 @@ if (process.env.STORAGE_BACKEND !== 'firebase') {
   app.use('/uploads', express.static(getUploadDir()));
 }
 
-// CORS configuration supporting credentials (HttpOnly cookies + Firebase origins)
-const corsRaw = process.env.CORS_ORIGIN || process.env.CLIENT_URL || '';
+// CORS configuration supporting Authorization Bearer requests from Firebase App Hosting & localhost
+const corsRaw = process.env.CORS_ORIGIN || process.env.CLIENT_URL || 'https://kumar-frontend--dossier-293fc.us-east4.hosted.app';
 
 const allowedOrigins = corsRaw
   .split(',')
@@ -90,10 +81,9 @@ app.use(cors({
   ]
 }));
 
-// Body & Cookie Parsers
+// Body Parsers
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
-app.use(cookieParser());
 
 // Health Check Endpoint (Cloud Run Readiness & Liveness Probe)
 const healthHandler = async (req, res) => {

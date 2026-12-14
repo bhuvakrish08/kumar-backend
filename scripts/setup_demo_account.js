@@ -17,12 +17,14 @@ require('dotenv').config();
 
 const bcrypt = require('bcryptjs');
 const { getPool } = require('../db');
+const { getFirebaseAuth } = require('../config/firebase');
 const { isFirestoreActive } = require('../src/services/dbEngine');
 const {
   getUserByUsernameOrEmail,
   getUserByEmail,
   createUser,
-  updateUserFields
+  updateUserFields,
+  linkUserFirebaseUid
 } = require('../src/services/firestore/firestoreService');
 
 function validateDemoPassword(rawPassword, { required = false } = {}) {
@@ -85,15 +87,35 @@ async function setupDemoAccountFirestore({ demoUsername, demoEmail }) {
 
     if (Object.keys(updates).length > 0) {
       await updateUserFields(existingUser.id, updates);
-      if (updates.password) {
-        console.log(`✅ Demo account '${demoUsername}' credentials/metadata synchronized cleanly.`);
-      } else {
-        console.log(`✅ Existing demo account '${demoUsername}' metadata synchronized (credentials untouched).`);
-      }
-    } else {
-      console.log(`✅ Existing demo account '${demoUsername}' already up to date (idempotent no-op).`);
     }
 
+    // Ensure Firebase Auth user exists and firebase_uid is mapped cleanly
+    try {
+      const fbAuth = getFirebaseAuth();
+      let fbUser = null;
+      try {
+        fbUser = await fbAuth.getUserByEmail(demoEmail);
+      } catch (lookupErr) {
+        if (lookupErr?.code !== 'auth/user-not-found') throw lookupErr;
+      }
+      if (!fbUser && demoPassword) {
+        fbUser = await fbAuth.createUser({
+          uid: `dossier_user_${existingUser.id}`,
+          email: demoEmail,
+          password: demoPassword,
+          displayName: 'Dossier Demo'
+        });
+      } else if (fbUser && demoPassword) {
+        await fbAuth.updateUser(fbUser.uid, { password: demoPassword, disabled: false });
+      }
+      if (fbUser && existingUser.firebase_uid !== fbUser.uid) {
+        await linkUserFirebaseUid(existingUser.id, fbUser.uid);
+      }
+    } catch (fbErr) {
+      console.warn(`⚠️ Firebase Auth sync skipped/failed for demo account: ${fbErr.message}`);
+    }
+
+    console.log(`✅ Existing demo account '${demoUsername}' verified and synchronized.`);
     return existingUser.id;
   }
 
@@ -108,6 +130,29 @@ async function setupDemoAccountFirestore({ demoUsername, demoEmail }) {
     password_hash: passwordHash,
     is_demo_account: true
   });
+
+  try {
+    const fbAuth = getFirebaseAuth();
+    let fbUser = null;
+    try {
+      fbUser = await fbAuth.getUserByEmail(demoEmail);
+    } catch (lookupErr) {
+      if (lookupErr?.code !== 'auth/user-not-found') throw lookupErr;
+    }
+    if (!fbUser) {
+      fbUser = await fbAuth.createUser({
+        uid: `dossier_user_${created.id}`,
+        email: demoEmail,
+        password: demoPassword,
+        displayName: 'Dossier Demo'
+      });
+    } else {
+      await fbAuth.updateUser(fbUser.uid, { password: demoPassword, disabled: false });
+    }
+    await linkUserFirebaseUid(created.id, fbUser.uid);
+  } catch (fbErr) {
+    console.warn(`⚠️ Firebase Auth provisioning warning for demo account: ${fbErr.message}`);
+  }
 
   console.log(`✅ Dedicated Firestore demo account '${demoUsername}' created successfully (ID: ${created.id}, is_demo_account = true, role = 'demo').`);
   return created.id;

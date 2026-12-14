@@ -3,6 +3,11 @@
  */
 
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
+process.env.CORS_ORIGIN = [
+  process.env.CORS_ORIGIN || '',
+  'https://dossier-app.hosted.app',
+  'https://kumar-frontend--dossier-293fc.us-east4.hosted.app'
+].filter(Boolean).join(',');
 const assert = require('assert');
 const http = require('http');
 
@@ -113,7 +118,7 @@ async function runReadinessTests() {
     () => {}
   );
   assert.strictEqual(rbacStatus, 403);
-  console.log('  ✅ [5/8] JWT 401 guard and separated RBAC 403 enforcement verified.');
+  console.log('  ✅ [5/8] Firebase Bearer 401 guard and separated RBAC 403 enforcement verified.');
   passed++;
 
   const tokens = buildContactSearchTokens({
