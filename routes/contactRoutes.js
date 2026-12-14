@@ -18,6 +18,8 @@ async function getContactSources(pool, contactId, userId) {
   return rows;
 }
 
+
+
 // GET /api/v1/contacts - List & Search (Strictly scoped to authenticated user)
 router.get('/', requireAuth, async (req, res) => {
   try {
