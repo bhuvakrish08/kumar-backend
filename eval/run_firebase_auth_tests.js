@@ -122,6 +122,9 @@ async function runTests() {
       if (token === 'wrong_project_token') {
         return { uid: 'fb_uid_owner_a', email: 'owner_a@example.com', aud: 'other-firebase-project' };
       }
+      if (token === 'wrong_issuer_token') {
+        return { uid: 'fb_uid_owner_a', email: 'owner_a@example.com', aud: 'dossier-293fc', iss: 'https://securetoken.google.com/other-firebase-project' };
+      }
       if (token === 'expired_token') {
         const err = new Error('Token expired');
         err.code = 'auth/id-token-expired';
@@ -182,12 +185,12 @@ async function runTests() {
     assert.strictEqual(rInvalid.statusCode, 401);
     console.log('  ✅ [2/10] Missing, malformed, and invalid tokens rejected with HTTP 401.');
 
-    // 3. Expired, revoked, deleted user, wrong-project audience -> 401
-    for (const badTok of ['expired_token', 'revoked_token', 'deleted_user_token', 'wrong_project_token']) {
+    // 3. Expired, revoked, deleted user, wrong-project audience, wrong issuer -> 401
+    for (const badTok of ['expired_token', 'revoked_token', 'deleted_user_token', 'wrong_project_token', 'wrong_issuer_token']) {
       const r = await httpRequest(server, 'GET', '/api/v1/auth/me', { Authorization: `Bearer ${badTok}` });
       assert.strictEqual(r.statusCode, 401, `Expected 401 for ${badTok}, got ${r.statusCode}`);
     }
-    console.log('  ✅ [3/10] Expired, revoked, deleted user, and wrong-project tokens rejected with HTTP 401.');
+    console.log('  ✅ [3/10] Expired, revoked, deleted user, wrong-project, and wrong-issuer tokens rejected with HTTP 401.');
 
     // 4. Disabled Firebase user & disabled Firestore profile -> 403
     const rDisFb = await httpRequest(server, 'GET', '/api/v1/auth/me', { Authorization: 'Bearer disabled_fb_token' });

@@ -171,6 +171,16 @@ function createFirebaseAuthMiddleware({
       err.code = 'auth/invalid-id-token';
       throw err;
     }
+    if (
+      !isEmulatorMode() &&
+      expectedProjectId &&
+      decodedToken.iss &&
+      decodedToken.iss !== `https://securetoken.google.com/${expectedProjectId}`
+    ) {
+      const err = new Error('Firebase ID token issuer does not match project');
+      err.code = 'auth/invalid-id-token';
+      throw err;
+    }
     if (decodedToken.disabled === true) {
       const err = new Error('User account is disabled');
       err.code = 'auth/user-disabled';

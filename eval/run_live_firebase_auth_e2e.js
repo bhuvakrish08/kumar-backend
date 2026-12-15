@@ -22,6 +22,7 @@ const { getDb, getFirebaseAuth, isEmulatorMode } = require('../config/firebase')
 const { linkUserFirebaseUid } = require('../src/services/firestore/firestoreService');
 const { invalidateUserAuthCache } = require('../middleware/verifyFirebaseToken');
 const app = require('../server');
+const bcrypt = require('bcryptjs');
 
 function loadFrontendWebApiKey() {
   if (process.env.NEXT_PUBLIC_FIREBASE_API_KEY) {
@@ -189,7 +190,9 @@ async function runControlledE2E() {
     assert.strictEqual(listCommitmentsRes.statusCode, 200);
     const listSourcesRes = await jsonRequest(`${baseUrl}/api/v1/sources`, 'GET', null, bearerHeader);
     assert.strictEqual(listSourcesRes.statusCode, 200);
-    console.log(`  ✅ [3/6] Protected /contacts, /commitments, /sources verified [${label}].`);
+    const listInteractionsRes = await jsonRequest(`${baseUrl}/api/v1/interactions`, 'GET', null, bearerHeader);
+    assert.strictEqual(listInteractionsRes.statusCode, 200);
+    console.log(`  ✅ [3/7] Protected /contacts, /commitments, /sources, /interactions verified [${label}].`);
 
     // 5. Verify unauthenticated request returns 401
     const unauthRes = await jsonRequest(`${baseUrl}/api/v1/contacts`, 'GET', null, {});
@@ -211,7 +214,35 @@ async function runControlledE2E() {
       const revokedRes = await jsonRequest(`${baseUrl}/api/v1/auth/me`, 'GET', null, bearerHeader);
       assert.strictEqual(revokedRes.statusCode, 401, `Expected 401 after revokeRefreshTokens, got ${revokedRes.statusCode}`);
     }
-    console.log(`  ✅ [6/6] Revocation check verified [${label}].`);
+    console.log(`  ✅ [6/7] Revocation check verified [${label}].`);
+
+    // 8. Isolated synthetic BCRYPT hash import compatibility test (for user 10023 migration validation)
+    const bcryptUid = `synth_bcrypt_${uniqueSuffix}`;
+    const bcryptEmail = `synth_bcrypt_${uniqueSuffix}@example.com`;
+    const bcryptPlain = `BcryptTest#${uniqueSuffix}!`;
+    const bcryptHash = await bcrypt.hash(bcryptPlain, 10);
+    try {
+      const importRes = await auth.importUsers(
+        [{
+          uid: bcryptUid,
+          email: bcryptEmail,
+          emailVerified: true,
+          passwordHash: Buffer.from(bcryptHash)
+        }],
+        { hash: { algorithm: 'BCRYPT' } }
+      );
+      assert.strictEqual(importRes.failureCount, 0, 'Synthetic BCRYPT importUsers must report 0 failures');
+      const importedSignIn = await signInWithIdentityToolkit({
+        apiKey,
+        email: bcryptEmail,
+        password: bcryptPlain,
+        emulatorHost: useEmulator ? process.env.FIREBASE_AUTH_EMULATOR_HOST : ''
+      });
+      assert(importedSignIn.idToken, 'Imported BCRYPT synthetic account must sign in cleanly');
+      console.log(`  ✅ [7/7] Synthetic BCRYPT importUsers + Identity Toolkit sign-in verified [${label}].`);
+    } finally {
+      await auth.deleteUser(bcryptUid).catch(() => {});
+    }
 
     console.log(`\n🎉 CONTROLLED FIREBASE AUTH INTEGRATION PASSED [${label}]!`);
   } finally {
