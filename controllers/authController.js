@@ -12,6 +12,7 @@ const {
   ACCESS_COOKIE_NAME,
   REFRESH_COOKIE_NAME,
   getJwtConfig,
+  isSecureCookieContext,
   getAccessCookieOptions,
   getRefreshCookieOptions,
   getClearAccessCookieOptions,
@@ -149,6 +150,15 @@ async function login(req, res) {
     }
 
     const sessionPayload = await issueAuthSession(req, res, user);
+    console.info(JSON.stringify({
+      event: 'auth_login_diag',
+      correlationId: req.correlationId || null,
+      userId: user.id,
+      role: sessionPayload.user?.role,
+      cookiesIssued: true,
+      secureCookieContext: isSecureCookieContext(req),
+      hasCsrfToken: Boolean(sessionPayload.csrfToken)
+    }));
     return res.status(200).json({
       message: 'Logged in successfully',
       ...sessionPayload
@@ -354,6 +364,13 @@ async function logout(req, res) {
 // ======================================================
 function me(req, res) {
   applyNoStoreHeaders(res);
+  console.info(JSON.stringify({
+    event: 'auth_me_diag',
+    correlationId: req.correlationId || null,
+    userId: req.user?.id || null,
+    role: req.user?.role || null,
+    authSource: req.authSource || null
+  }));
   return res.status(200).json({
     user: req.user,
     csrfToken: generateCsrfToken(req.user.id)

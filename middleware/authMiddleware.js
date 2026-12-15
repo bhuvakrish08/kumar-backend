@@ -135,6 +135,15 @@ function createJwtAuthMiddleware({
 
     const { token, source } = extractAccessToken(req);
     if (!token) {
+      console.warn(JSON.stringify({
+        event: 'verifyJWT_diag',
+        correlationId: req.correlationId || null,
+        path: req.originalUrl || req.url,
+        cookiePresent: Boolean(req?.cookies?.[ACCESS_COOKIE_NAME]),
+        refreshCookiePresent: Boolean(req?.cookies?.[REFRESH_COOKIE_NAME]),
+        bearerPresent: false,
+        reason: 'missing_token'
+      }));
       return res.status(401).json({ error: 'Unauthorized: Authentication required' });
     }
 
@@ -145,6 +154,13 @@ function createJwtAuthMiddleware({
       if (err.message && err.message.includes('FATAL SECURITY ERROR')) {
         return res.status(500).json({ error: 'Authentication service misconfigured' });
       }
+      console.warn(JSON.stringify({
+        event: 'verifyJWT_diag',
+        correlationId: req.correlationId || null,
+        path: req.originalUrl || req.url,
+        authSource: source,
+        reason: err.name || 'invalid_or_expired_jwt'
+      }));
       return res.status(401).json({ error: 'Unauthorized: Invalid or expired session' });
     }
 
