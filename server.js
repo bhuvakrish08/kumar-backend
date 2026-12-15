@@ -1,7 +1,6 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const cookieParser = require('cookie-parser');
 
 const authRoutes = require('./routes/authRoutes');
 const contactRoutes = require('./routes/contactRoutes');
@@ -20,7 +19,7 @@ const { compressionMiddleware } = require('./middleware/compressionMiddleware');
 const { isKeyConfigured } = require('./lib/geminiAdapter');
 const { getFirebaseStatus } = require('./config/firebase');
 const { getDbEngine, checkActiveDbHealth } = require('./src/services/dbEngine');
-const { isOriginAllowed } = require('./middleware/authMiddleware');
+const { isOriginAllowed } = require('./middleware/verifyFirebaseToken');
 
 const app = express();
 const PORT = Number(process.env.PORT || 8080);
@@ -34,9 +33,6 @@ app.set('trust proxy', 1);
 // Compress eligible JSON/text responses for fast payload delivery
 app.use(compressionMiddleware);
 
-// Parse HttpOnly JWT cookies cleanly before CORS/routes
-app.use(cookieParser());
-
 // Correlation ID & Cloud Logging telemetry middleware
 app.use(correlationMiddleware);
 
@@ -45,7 +41,7 @@ if (process.env.STORAGE_BACKEND !== 'firebase') {
   app.use('/uploads', express.static(getUploadDir()));
 }
 
-// CORS configuration supporting HttpOnly cookie credentials from Firebase App Hosting & localhost
+// CORS configuration supporting Firebase ID Token Bearer authorization from App Hosting & localhost
 app.use(cors({
   origin: function (origin, callback) {
     if (isOriginAllowed(origin)) {
@@ -61,7 +57,6 @@ app.use(cors({
   allowedHeaders: [
     'Content-Type',
     'Authorization',
-    'X-CSRF-Token',
     'X-Requested-With',
     'X-Correlation-Id',
     'Accept',

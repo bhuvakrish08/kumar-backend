@@ -23,11 +23,11 @@
 require('dotenv').config();
 const http = require('http');
 const express = require('express');
-const cookieParser = require('cookie-parser');
 const bcrypt = require('bcryptjs');
 const fs = require('fs');
 const path = require('path');
 const { getPool } = require('../db');
+const { getFirebaseAuth } = require('../config/firebase');
 
 const authRoutes = require('../routes/authRoutes');
 const contactRoutes = require('../routes/contactRoutes');
@@ -89,12 +89,10 @@ async function runSprint3A1SecurityEval() {
   process.env.AI_PROVIDER = 'rule-engine';
 
   const pool = getPool();
-  const cookieName = 'dossier_session';
 
   // Create isolated express app
   const app = express();
   app.use(express.json());
-  app.use(cookieParser());
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/contacts', contactRoutes);
   app.use('/api/v1/tell-dossier', tellDossierRoutes);
@@ -122,9 +120,9 @@ async function runSprint3A1SecurityEval() {
 
     // 1. Ensure real account 'kumar' exists with is_demo_account = 0
     await pool.query(
-      `INSERT INTO users (username, password, email, is_demo_account) 
-       VALUES ('kumar', ?, 'kumar@example.com', 0) 
-       ON DUPLICATE KEY UPDATE password = ?, is_demo_account = 0`,
+      `INSERT INTO users (username, password, email, firebase_uid, is_demo_account) 
+       VALUES ('kumar', ?, 'kumar@example.com', 's3a1_fb_uid_kumar', 0) 
+       ON DUPLICATE KEY UPDATE password = ?, firebase_uid = 's3a1_fb_uid_kumar', is_demo_account = 0`,
       [hashKumar, hashKumar]
     );
     const [kumarRows] = await pool.query("SELECT id, password FROM users WHERE username = 'kumar'");
@@ -133,9 +131,9 @@ async function runSprint3A1SecurityEval() {
 
     // 2. Ensure dedicated demo account 'dossier_demo' exists with is_demo_account = 1
     await pool.query(
-      `INSERT INTO users (username, password, email, is_demo_account) 
-       VALUES ('dossier_demo', ?, 'demo@dossier.local', 1) 
-       ON DUPLICATE KEY UPDATE password = ?, is_demo_account = 1`,
+      `INSERT INTO users (username, password, email, firebase_uid, is_demo_account) 
+       VALUES ('dossier_demo', ?, 'demo@dossier.local', 's3a1_fb_uid_demo', 1) 
+       ON DUPLICATE KEY UPDATE password = ?, firebase_uid = 's3a1_fb_uid_demo', is_demo_account = 1`,
       [hashDemo, hashDemo]
     );
     const [demoUserRows] = await pool.query("SELECT id FROM users WHERE username = 'dossier_demo'");
@@ -150,14 +148,16 @@ async function runSprint3A1SecurityEval() {
     );
     const kumarPrivateContactId = kumarContactRes.insertId;
 
-    // Authenticate both accounts
-    const loginKumar = await request(server, 'POST', '/api/v1/auth/login', {}, { username: 'kumar', password: kumarPass });
-    const cookieKumar = parseCookie(loginKumar.cookies, cookieName);
-    const headersKumar = { Cookie: `${cookieName}=${cookieKumar}` };
+    const fbAuth = getFirebaseAuth();
+    const origVerify = fbAuth.verifyIdToken.bind(fbAuth);
+    fbAuth.verifyIdToken = async (tok, chk) => {
+      if (tok === 's3a1_tok_kumar') return { uid: 's3a1_fb_uid_kumar', email: 'kumar@example.com' };
+      if (tok === 's3a1_tok_demo') return { uid: 's3a1_fb_uid_demo', email: 'demo@dossier.local' };
+      return origVerify(tok, chk);
+    };
 
-    const loginDemo = await request(server, 'POST', '/api/v1/auth/login', {}, { username: 'dossier_demo', password: demoPass });
-    const cookieDemo = parseCookie(loginDemo.cookies, cookieName);
-    const headersDemo = { Cookie: `${cookieName}=${cookieDemo}` };
+    const headersKumar = { Authorization: 'Bearer s3a1_tok_kumar' };
+    const headersDemo = { Authorization: 'Bearer s3a1_tok_demo' };
 
     // =============================================================
     // PROVISIONING SECURITY TESTS (Section 3 Fail-Closed Enforcement)

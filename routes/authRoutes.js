@@ -1,5 +1,9 @@
 /**
- * Traditional JWT & HttpOnly Cookie Authentication Routes (/api/v1/auth)
+ * Firebase Authentication Profile & Onboarding Routes (/api/v1/auth)
+ *
+ * Sign-in, ID token refresh, sign-out, and password reset/update are handled
+ * directly by Firebase Authentication Client SDK. Backend routes verify
+ * Firebase ID tokens via Firebase Admin SDK and manage Firestore profiles.
  */
 
 const express = require('express');
@@ -7,27 +11,18 @@ const router = express.Router();
 
 const authController = require('../controllers/authController');
 const {
-  verifyJWT,
-  csrfProtection,
-  loginRateLimiter
-} = require('../middleware/authMiddleware');
+  verifyFirebaseToken,
+  verifyFirebaseTokenStrict,
+  verifyFirebaseTokenOnly
+} = require('../middleware/verifyFirebaseToken');
 
-router.post('/login', loginRateLimiter, authController.login);
-router.post('/register', authController.register);
-router.post('/refresh', csrfProtection, authController.refresh);
-router.post('/logout', csrfProtection, authController.logout);
-router.get('/me', verifyJWT, authController.me);
+router.get('/me', verifyFirebaseToken, authController.me);
+router.post('/register', verifyFirebaseTokenOnly, authController.register);
 
-router.put('/profile', verifyJWT, csrfProtection, authController.updateProfile);
-router.post('/profile', verifyJWT, csrfProtection, authController.updateProfile);
+router.put('/profile', verifyFirebaseTokenStrict, authController.updateProfile);
+router.post('/profile', verifyFirebaseTokenStrict, authController.updateProfile);
 
-router.put('/change-credentials', verifyJWT, csrfProtection, authController.changeCredentials);
-router.post('/change-credentials', verifyJWT, csrfProtection, authController.changeCredentials);
-router.put('/change-password', verifyJWT, csrfProtection, authController.changeCredentials);
-router.post('/change-password', verifyJWT, csrfProtection, authController.changeCredentials);
-
-router.post('/forgot-password', loginRateLimiter, authController.forgotPassword);
-router.post('/verify-otp', loginRateLimiter, authController.verifyOtp);
-router.post('/reset-password', loginRateLimiter, authController.resetPassword);
+router.put('/change-credentials', verifyFirebaseTokenStrict, authController.changeCredentials);
+router.post('/change-credentials', verifyFirebaseTokenStrict, authController.changeCredentials);
 
 module.exports = router;

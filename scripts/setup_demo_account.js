@@ -18,11 +18,13 @@ require('dotenv').config();
 const bcrypt = require('bcryptjs');
 const { getPool } = require('../db');
 const { isFirestoreActive } = require('../src/services/dbEngine');
+const { getFirebaseAuth, isFirebaseConfigured } = require('../config/firebase');
 const {
   getUserByUsernameOrEmail,
   getUserByEmail,
   createUser,
-  updateUserFields
+  updateUserFields,
+  linkUserFirebaseUid
 } = require('../src/services/firestore/firestoreService');
 
 function validateDemoPassword(rawPassword, { required = false } = {}) {
@@ -44,9 +46,52 @@ function validateDemoPassword(rawPassword, { required = false } = {}) {
   return trimmed;
 }
 
-async function setupDemoAccountFirestore({ demoUsername, demoEmail }) {
+async function syncDemoFirebaseAuth({ authClient = null, demoId, demoEmail, demoPassword } = {}) {
+  const auth = authClient || getFirebaseAuth();
+  const plannedUid = `dossier_user_${demoId}`;
+  let fbUser = null;
+
+  try {
+    fbUser = await auth.getUserByEmail(demoEmail);
+  } catch (err) {
+    if (err?.code !== 'auth/user-not-found') throw err;
+  }
+
+  if (!fbUser) {
+    try {
+      const byUid = await auth.getUser(plannedUid);
+      if (byUid && String(byUid.email || '').trim().toLowerCase() !== demoEmail) {
+        throw new Error(`SECURITY REJECTION: Planned demo UID ${plannedUid} already belongs to another Firebase Auth identity.`);
+      }
+      fbUser = byUid;
+    } catch (err) {
+      if (err?.code !== 'auth/user-not-found') throw err;
+    }
+  }
+
+  if (!fbUser) {
+    if (!demoPassword) {
+      throw new Error('DEMO_USER_PASSWORD is required to provision missing Firebase Auth user for demo account');
+    }
+    fbUser = await auth.createUser({
+      uid: plannedUid,
+      email: demoEmail,
+      password: demoPassword,
+      displayName: 'Dossier Demo',
+      disabled: false,
+      emailVerified: true
+    });
+  } else if (demoPassword) {
+    await auth.updateUser(fbUser.uid, { password: demoPassword, disabled: false });
+  }
+
+  await linkUserFirebaseUid(demoId, fbUser.uid);
+  return fbUser.uid;
+}
+
+async function setupDemoAccountFirestore({ demoUsername, demoEmail, authClient = null, syncFirebaseAuthFlag = false }) {
   const existingByUsername = await getUserByUsernameOrEmail(demoUsername);
-  const existingUser = existingByUsername || (await getUserByEmail(demoEmail));
+  const existingUser = existingByUsername || (await getEmailUserSafe(demoEmail));
 
   if (existingUser) {
     const isDemoRole = !existingUser.role || existingUser.role === 'demo';
@@ -87,6 +132,15 @@ async function setupDemoAccountFirestore({ demoUsername, demoEmail }) {
       await updateUserFields(existingUser.id, updates);
     }
 
+    if ((syncFirebaseAuthFlag || authClient) && isFirebaseConfigured()) {
+      await syncDemoFirebaseAuth({
+        authClient,
+        demoId: existingUser.id,
+        demoEmail,
+        demoPassword
+      });
+    }
+
     console.log(`✅ Existing demo account '${demoUsername}' verified and synchronized.`);
     return existingUser.id;
   }
@@ -103,8 +157,21 @@ async function setupDemoAccountFirestore({ demoUsername, demoEmail }) {
     is_demo_account: true
   });
 
+  if ((syncFirebaseAuthFlag || authClient) && isFirebaseConfigured()) {
+    await syncDemoFirebaseAuth({
+      authClient,
+      demoId: created.id,
+      demoEmail,
+      demoPassword
+    });
+  }
+
   console.log(`✅ Dedicated Firestore demo account '${demoUsername}' created successfully (ID: ${created.id}, is_demo_account = true, role = 'demo').`);
   return created.id;
+}
+
+async function getEmailUserSafe(demoEmail) {
+  return getUserByEmail(demoEmail);
 }
 
 async function setupDemoAccountMySql({ demoUsername, demoEmail }) {
@@ -163,21 +230,26 @@ async function setupDemoAccountMySql({ demoUsername, demoEmail }) {
   return demoUserId;
 }
 
-async function setupDemoAccount() {
+async function setupDemoAccount(options = {}) {
   const demoUsername = 'dossier_demo';
   const demoEmail = 'demo@dossier.local';
 
   console.log('🔒 Provisioning isolated synthetic demo account...');
 
   if (isFirestoreActive()) {
-    return setupDemoAccountFirestore({ demoUsername, demoEmail });
+    return setupDemoAccountFirestore({
+      demoUsername,
+      demoEmail,
+      authClient: options.authClient || null,
+      syncFirebaseAuthFlag: Boolean(options.syncFirebaseAuth)
+    });
   }
 
   return setupDemoAccountMySql({ demoUsername, demoEmail });
 }
 
 if (require.main === module) {
-  setupDemoAccount()
+  setupDemoAccount({ syncFirebaseAuth: true })
     .then((id) => {
       console.log(`🎉 Demo account provisioning complete (User ID: ${id})`);
       process.exit(0);
@@ -188,4 +260,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { setupDemoAccount };
+module.exports = { setupDemoAccount, syncDemoFirebaseAuth };

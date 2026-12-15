@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const { getPool } = require('../db');
-const { requireAuth } = require('../middleware/authMiddleware');
+const { requireAuth } = require('../middleware/verifyFirebaseToken');
 const { extractCandidateFactsWithAdapter } = require('../lib/aiAdapter');
 const { resolveIdentity } = require('../lib/identityResolution');
 const { analyzeTemporalTransitions, saveContactHistoryTransitions } = require('../lib/temporalReconciliation');

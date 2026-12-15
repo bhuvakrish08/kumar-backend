@@ -20,11 +20,10 @@
 
 const http = require('http');
 const express = require('express');
-const cookieParser = require('cookie-parser');
-const bcrypt = require('bcryptjs');
 const fs = require('fs');
 const path = require('path');
 const { getPool } = require('../db');
+const { getFirebaseAuth } = require('../config/firebase');
 
 const authRoutes = require('../routes/authRoutes');
 const contactRoutes = require('../routes/contactRoutes');
@@ -84,12 +83,10 @@ async function runSecurityRegressionTests() {
   process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-session-secret-key-1234567890';
 
   const pool = getPool();
-  const cookieName = 'dossier_session';
 
   // Create isolated express app
   const app = express();
   app.use(express.json());
-  app.use(cookieParser());
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/contacts', contactRoutes);
   app.use('/api/v1/tell-dossier', tellDossierRoutes);
@@ -98,19 +95,11 @@ async function runSecurityRegressionTests() {
 
   const server = app.listen(0);
 
-  // Users setup
-  const userAPass = 'SecurePassword123!';
-  const userBPass = 'SecurePassword456!';
-  const hashA = await bcrypt.hash(userAPass, 10);
-  const hashB = await bcrypt.hash(userBPass, 10);
-
   await pool.query(
-    'INSERT INTO users (username, password, email, is_demo_account) VALUES ("sec_user_a", ?, "sec_user_a@example.com", 0) ON DUPLICATE KEY UPDATE password = ?',
-    [hashA, hashA]
+    'INSERT INTO users (username, firebase_uid, email, is_demo_account) VALUES ("sec_user_a", "sec_fb_uid_a", "sec_user_a@example.com", 0) ON DUPLICATE KEY UPDATE firebase_uid = "sec_fb_uid_a"'
   );
   await pool.query(
-    'INSERT INTO users (username, password, email, is_demo_account) VALUES ("sec_user_b", ?, "sec_user_b@example.com", 0) ON DUPLICATE KEY UPDATE password = ?',
-    [hashB, hashB]
+    'INSERT INTO users (username, firebase_uid, email, is_demo_account) VALUES ("sec_user_b", "sec_fb_uid_b", "sec_user_b@example.com", 0) ON DUPLICATE KEY UPDATE firebase_uid = "sec_fb_uid_b"'
   );
 
   const [uARows] = await pool.query('SELECT id FROM users WHERE username = "sec_user_a"');
@@ -118,19 +107,16 @@ async function runSecurityRegressionTests() {
   const [uBRows] = await pool.query('SELECT id FROM users WHERE username = "sec_user_b"');
   const userBId = uBRows[0].id;
 
-  // Authenticate users
-  const loginA = await makeRequest(server, 'POST', '/api/v1/auth/login', {}, { username: 'sec_user_a', password: userAPass });
-  const loginB = await makeRequest(server, 'POST', '/api/v1/auth/login', {}, { username: 'sec_user_b', password: userBPass });
+  const fbAuth = getFirebaseAuth();
+  const origVerify = fbAuth.verifyIdToken.bind(fbAuth);
+  fbAuth.verifyIdToken = async (tok, chk) => {
+    if (tok === 'sec_tok_a') return { uid: 'sec_fb_uid_a', email: 'sec_user_a@example.com' };
+    if (tok === 'sec_tok_b') return { uid: 'sec_fb_uid_b', email: 'sec_user_b@example.com' };
+    return origVerify(tok, chk);
+  };
 
-  const cookieA = parseCookie(loginA.cookies, cookieName);
-  const cookieB = parseCookie(loginB.cookies, cookieName);
-
-  if (!cookieA || !cookieB) {
-    throw new Error('Failed to obtain authentication cookies for test users');
-  }
-
-  const headersA = { Cookie: `${cookieName}=${cookieA}` };
-  const headersB = { Cookie: `${cookieName}=${cookieB}` };
+  const headersA = { Authorization: 'Bearer sec_tok_a' };
+  const headersB = { Authorization: 'Bearer sec_tok_b' };
 
   const testResults = [];
 

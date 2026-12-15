@@ -17,8 +17,8 @@ process.env.SESSION_SECRET = process.env.SESSION_SECRET || 'test-session-secret-
 process.env.AI_PROVIDER = 'rule-engine';
 const http = require('http');
 const express = require('express');
-const cookieParser = require('cookie-parser');
 const { getPool } = require('../db');
+const { getFirebaseAuth } = require('../config/firebase');
 const { resetDemoData } = require('../scripts/demo_reset');
 
 const authRoutes = require('../routes/authRoutes');
@@ -95,7 +95,6 @@ async function runDemoScenarios() {
   // 2. Setup test server
   const app = express();
   app.use(express.json());
-  app.use(cookieParser());
 
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/contacts', contactRoutes);
@@ -110,24 +109,17 @@ async function runDemoScenarios() {
 
   const server = app.listen(0);
 
-  const cookieName = 'dossier_session';
-
   try {
-    // Authenticate as dedicated synthetic demo account 'dossier_demo'
-    const demoPassword = process.env.DEMO_USER_PASSWORD || 'DemoSecurePassword2026!';
+    // Authenticate as dedicated synthetic demo account 'dossier_demo' via Firebase Bearer ID token
     console.log('🔑 Authenticating synthetic demo user "dossier_demo"...');
-    const loginRes = await request(server, 'POST', '/api/v1/auth/login', {}, {
-      username: 'dossier_demo',
-      password: demoPassword
-    });
-
-    if (loginRes.statusCode !== 200) {
-      throw new Error(`Authentication failed for dossier_demo: ${JSON.stringify(loginRes.body)}`);
-    }
-
-    const sessionCookie = parseCookie(loginRes.cookies, cookieName);
-    const authHeaders = { Cookie: `${cookieName}=${sessionCookie}` };
-    console.log('   ✅ Authenticated with HttpOnly session.\n');
+    const demoFbUid = `demo_fb_uid_${demoUserId}`;
+    const pool = getPool();
+    await pool.query('UPDATE users SET firebase_uid = ? WHERE id = ?', [demoFbUid, demoUserId]);
+    const fbAuth = getFirebaseAuth();
+    const origVerify = fbAuth.verifyIdToken.bind(fbAuth);
+    fbAuth.verifyIdToken = async (tok, chk) => (tok === 'demo_eval_tok' ? { uid: demoFbUid, email: 'demo@dossier.local' } : origVerify(tok, chk));
+    const authHeaders = { Authorization: 'Bearer demo_eval_tok' };
+    console.log('   ✅ Authenticated with Firebase Bearer ID token.\n');
 
     // =========================================================================
     // SCENARIO 1: New Person (Susan Chen)

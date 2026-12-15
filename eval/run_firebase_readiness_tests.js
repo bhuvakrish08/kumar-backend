@@ -20,7 +20,7 @@ const {
   MAX_UPLOAD_BYTES
 } = require('../src/services/storageService');
 const { buildContactSearchTokens, contactMatchesQuery } = require('../src/services/firestore/firestoreService');
-const { requireAuth, requireRole } = require('../middleware/authMiddleware');
+const { requireAuth, requireRole } = require('../middleware/verifyFirebaseToken');
 const app = require('../server');
 
 function httpRequest(server, method, reqPath, headers = {}) {

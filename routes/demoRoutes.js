@@ -4,7 +4,7 @@
 
 const express = require('express');
 const router = express.Router();
-const { requireAuth } = require('../middleware/authMiddleware');
+const { verifyFirebaseTokenStrict: requireAuth } = require('../middleware/verifyFirebaseToken');
 const { resetDemoData } = require('../scripts/demo_reset');
 const { getPool } = require('../db');
 const { isFirestoreActive } = require('../src/services/dbEngine');

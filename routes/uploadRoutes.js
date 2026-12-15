@@ -14,7 +14,7 @@ const router = express.Router();
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
-const { requireAuth } = require('../middleware/authMiddleware');
+const { requireAuth } = require('../middleware/verifyFirebaseToken');
 const { getUploadDir } = require('../lib/uploadConfig');
 const {
   MAX_UPLOAD_BYTES,
