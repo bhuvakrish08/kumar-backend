@@ -6,9 +6,8 @@ const { extractCandidateFactsWithAdapter } = require('../lib/aiAdapter');
 const { resolveIdentity } = require('../lib/identityResolution');
 const { analyzeTemporalTransitions, saveContactHistoryTransitions } = require('../lib/temporalReconciliation');
 const { PARSER_VERSION } = require('../lib/intelligence');
-const { buildNarrative } = require('../lib/narrative');
 const { isFirestoreActive } = require('../src/services/dbEngine');
-const { listAllContacts, listContacts } = require('../src/services/firestore/firestoreService');
+const { listAllContacts } = require('../src/services/firestore/firestoreService');
 const firestoreTellService = require('../src/services/firestore/firestoreTellService');
 
 /**
@@ -397,14 +396,7 @@ router.post('/commit', requireAuth, async (req, res) => {
       });
     }
 
-    // 2. Validate accepted_items against strict allowed schema
-    const validationRes = validateAcceptedItems(accepted_items);
-    if (!validationRes.valid) {
-      connection.release();
-      return res.status(400).json({ error: validationRes.error });
-    }
-
-    // 3. Security Check: Verify Candidate Fact belongs to this input event and user
+    // 2. Security Check: Verify Candidate Fact belongs to this input event and user
     let candidateFact = null;
     if (candidate_fact_id) {
       const [candRows] = await connection.query(

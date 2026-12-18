@@ -10,7 +10,6 @@
 const { getPool } = require('../db');
 const { isFirestoreActive } = require('../src/services/dbEngine');
 const {
-  getUserById,
   getUserByFirebaseUid,
   createUser,
   updateUserFields
@@ -18,14 +17,10 @@ const {
 const {
   buildTrustedReqUser,
   isUserAccountDisabled,
+  setNoStoreHeaders,
   primeUserAuthCache,
   invalidateUserAuthCache
 } = require('../middleware/verifyFirebaseToken');
-
-function applyNoStoreHeaders(res) {
-  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
-  res.set('Pragma', 'no-cache');
-}
 
 function sanitizeUserResponse(userDoc, firebaseToken = null) {
   if (firebaseToken) {
@@ -53,7 +48,7 @@ function sanitizeUserResponse(userDoc, firebaseToken = null) {
 // Returns verified trusted Firestore profile, roles, and permissions
 // ======================================================
 function me(req, res) {
-  applyNoStoreHeaders(res);
+  setNoStoreHeaders(res);
   return res.status(200).json({ user: req.user });
 }
 
@@ -63,7 +58,7 @@ function me(req, res) {
 // Never trusts client-provided role, permissions, id, or is_demo_account.
 // ======================================================
 async function register(req, res) {
-  applyNoStoreHeaders(res);
+  setNoStoreHeaders(res);
   try {
     const firebaseUid = req.auth?.uid || req.firebaseToken?.uid;
     const rawEmail = req.auth?.email || req.firebaseToken?.email;
@@ -75,11 +70,13 @@ async function register(req, res) {
       });
     }
 
-    const { username, name, full_name, mobile, mobile_no, phone_region } = req.body || {};
-    const trimmedUsername = (username || verifiedEmail.split('@')[0] || '').trim();
+    const { username, name, full_name, mobile, mobile_no, phone_region, timezone } = req.body || {};
+    const emailPrefix = (verifiedEmail.split('@')[0] || 'user').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 24);
+    const trimmedName = (full_name || name || username || emailPrefix).trim();
+    const trimmedUsername = (username || `${emailPrefix}_${firebaseUid.slice(0, 6)}`).trim();
     const trimmedMobile = (mobile_no || mobile || '').trim();
-    const trimmedName = (full_name || name || trimmedUsername || verifiedEmail).trim();
     const cleanRegion = phone_region ? String(phone_region).trim().toUpperCase().slice(0, 2) : null;
+    const cleanTimezone = typeof timezone === 'string' && timezone.trim() ? timezone.trim().slice(0, 64) : 'UTC';
 
     if (!trimmedUsername) {
       return res.status(400).json({ error: 'Username is required' });
@@ -107,6 +104,7 @@ async function register(req, res) {
         password_hash: null,
         firebase_uid: firebaseUid,
         phone_region: cleanRegion,
+        timezone: cleanTimezone,
         is_demo_account: false
       });
 
@@ -170,7 +168,7 @@ async function register(req, res) {
 }
 
 function extractAllowedProfileUpdates(body = {}) {
-  const { full_name, name, phone_region, mobile_no } = body || {};
+  const { full_name, name, phone_region, mobile_no, timezone, username } = body || {};
   const updates = {};
 
   if (typeof full_name === 'string' && full_name.trim()) {
@@ -181,6 +179,10 @@ function extractAllowedProfileUpdates(body = {}) {
     updates.full_name = name.trim();
   }
 
+  if (typeof username === 'string' && username.trim()) {
+    updates.username = username.trim().slice(0, 50);
+  }
+
   if (typeof phone_region === 'string' && phone_region.trim()) {
     updates.phone_region = phone_region.trim().toUpperCase().slice(0, 2);
   }
@@ -189,13 +191,16 @@ function extractAllowedProfileUpdates(body = {}) {
     updates.mobile_no = mobile_no.trim();
   }
 
+  if (typeof timezone === 'string' && timezone.trim()) {
+    updates.timezone = timezone.trim().slice(0, 64);
+  }
+
   return updates;
 }
 
 async function applyProfileUpdates(userId, updates) {
   if (isFirestoreActive()) {
-    await updateUserFields(userId, updates);
-    return getUserById(userId);
+    return updateUserFields(userId, updates);
   }
   const pool = getPool();
   const setClauses = [];
@@ -215,7 +220,7 @@ async function applyProfileUpdates(userId, updates) {
 // Updates allowed non-privilege metadata fields only
 // ======================================================
 async function updateProfile(req, res) {
-  applyNoStoreHeaders(res);
+  setNoStoreHeaders(res);
   try {
     const userId = req.user.id;
     const updates = extractAllowedProfileUpdates(req.body);
@@ -246,7 +251,7 @@ async function updateProfile(req, res) {
 // Firebase Client SDK credential updates (passwords managed by Firebase Auth).
 // ======================================================
 async function changeCredentials(req, res) {
-  applyNoStoreHeaders(res);
+  setNoStoreHeaders(res);
   try {
     const userId = req.user.id;
     const updates = extractAllowedProfileUpdates(req.body);
@@ -255,8 +260,7 @@ async function changeCredentials(req, res) {
     if (Object.keys(updates).length > 0) {
       updatedUser = await applyProfileUpdates(userId, updates);
     } else if (isFirestoreActive()) {
-      await updateUserFields(userId, { updated_at: new Date().toISOString() });
-      updatedUser = await getUserById(userId);
+      updatedUser = await updateUserFields(userId, { updated_at: new Date().toISOString() });
     }
 
     invalidateUserAuthCache(req.auth?.uid || userId);

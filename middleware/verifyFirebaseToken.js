@@ -89,7 +89,8 @@ function buildTrustedReqUser(decodedToken, userProfile) {
     status: userProfile.status || (isDisabled ? 'inactive' : 'active'),
     isActive: !isDisabled,
     is_demo_account: Boolean(userProfile.is_demo_account),
-    phone_region: userProfile.phone_region || null
+    phone_region: userProfile.phone_region || null,
+    timezone: userProfile.timezone || 'UTC'
   };
 }
 
@@ -148,7 +149,7 @@ async function fetchProfileCached(uid, userLoader) {
 function createFirebaseAuthMiddleware({
   authProvider = () => getFirebaseAuth(),
   userLoader = defaultFetchUserByFirebaseUid,
-  checkRevoked = process.env.FIREBASE_CHECK_REVOKED !== 'false',
+  checkRevoked = process.env.FIREBASE_CHECK_REVOKED === 'true',
   expectedProjectId = getProjectId(),
   useCache = true
 } = {}) {
@@ -191,19 +192,31 @@ function createFirebaseAuthMiddleware({
 
   function mapVerifyError(err, res) {
     const code = String(err?.code || '');
+    const msg = String(err?.message || '');
     if (code === 'auth/user-disabled') {
-      return res.status(403).json({ error: 'Forbidden: Firebase user account is disabled' });
+      return res.status(403).json({ error: 'Forbidden: Firebase user account is disabled', code: 'USER_DISABLED' });
     }
     if (code === 'auth/id-token-expired') {
-      return res.status(401).json({ error: 'Unauthorized: Firebase ID token expired' });
+      return res.status(401).json({ error: 'Unauthorized: Firebase ID token expired', code: 'TOKEN_EXPIRED' });
     }
     if (code === 'auth/id-token-revoked') {
-      return res.status(401).json({ error: 'Unauthorized: Session has been revoked' });
+      return res.status(401).json({ error: 'Unauthorized: Session has been revoked', code: 'TOKEN_REVOKED' });
     }
     if (code === 'auth/user-not-found') {
-      return res.status(401).json({ error: 'Unauthorized: Firebase user no longer exists' });
+      return res.status(401).json({ error: 'Unauthorized: Firebase user no longer exists', code: 'FIREBASE_USER_NOT_FOUND' });
     }
-    console.warn('[verifyFirebaseToken] Token verification failed:', code || err?.message || 'unknown');
+    if (
+      code === 'auth/insufficient-permission' ||
+      code === 'auth/invalid-credential' ||
+      code === 'auth/project-not-found' ||
+      code === 'auth/internal-error' ||
+      code.startsWith('app/') ||
+      /insufficient permission|PERMISSION_DENIED/i.test(msg)
+    ) {
+      console.error('[verifyFirebaseToken] Admin SDK infrastructure error:', code || msg);
+      return res.status(503).json({ error: 'Authentication service unavailable', code: 'FIREBASE_AUTH_UNAVAILABLE' });
+    }
+    console.warn('[verifyFirebaseToken] Token verification failed:', code || 'unknown');
     return res.status(401).json({ error: 'Unauthorized: Invalid or expired authentication token' });
   }
 
@@ -330,7 +343,14 @@ function requirePermission(...requiredPermissions) {
   };
 }
 
+let cachedCorsKey = null;
+let cachedCorsOrigins = null;
+
 function getAllowedCorsOrigins() {
+  const cacheKey = `${process.env.CORS_ORIGIN || ''}|${process.env.CLIENT_URL || ''}`;
+  if (cachedCorsOrigins && cachedCorsKey === cacheKey) {
+    return cachedCorsOrigins;
+  }
   const rawList = [
     process.env.CORS_ORIGIN || '',
     process.env.CLIENT_URL || '',
@@ -338,7 +358,7 @@ function getAllowedCorsOrigins() {
   ]
     .filter(Boolean)
     .join(',');
-  return Array.from(
+  cachedCorsOrigins = Array.from(
     new Set(
       rawList
         .split(',')
@@ -346,6 +366,8 @@ function getAllowedCorsOrigins() {
         .filter(Boolean)
     )
   );
+  cachedCorsKey = cacheKey;
+  return cachedCorsOrigins;
 }
 
 function isOriginAllowed(origin) {
@@ -379,6 +401,7 @@ module.exports = {
   extractBearerToken,
   getAllowedCorsOrigins,
   isOriginAllowed,
+  setNoStoreHeaders,
   primeUserAuthCache,
   invalidateUserAuthCache,
   clearUserAuthCache

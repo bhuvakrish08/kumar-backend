@@ -6,6 +6,7 @@ const { buildNarrative } = require('../lib/narrative');
 const { contactValues, sourceNames, replaceSources } = require('../lib/save-contact');
 const { isFirestoreActive } = require('../src/services/dbEngine');
 const firestoreService = require('../src/services/firestore/firestoreService');
+const memoryService = require('../src/services/firestore/memoryService');
 
 async function getContactSources(pool, contactId, userId) {
   const [rows] = await pool.query(
@@ -77,6 +78,43 @@ router.get('/', requireAuth, async (req, res) => {
   }
 });
 
+// GET /api/v1/contacts/search - Search Contacts (must precede /:id)
+router.get('/search', requireAuth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const q = (req.query.q || '').trim();
+    if (isFirestoreActive()) {
+      const rows = await firestoreService.listContacts(userId, { q, limit: 100 });
+      return res.json(rows);
+    }
+    return res.json([]);
+  } catch (err) {
+    console.error('Search contacts error:', err);
+    return res.status(500).json({ error: 'Failed to search contacts' });
+  }
+});
+
+// POST /api/v1/contacts/check-duplicates
+router.post('/check-duplicates', requireAuth, async (req, res) => {
+  try {
+    const userId = req.user.id;
+    if (!isFirestoreActive()) {
+      return res.json({ duplicates: [] });
+    }
+    const matches = await firestoreService.checkDuplicateContacts(userId, req.body || {});
+    return res.json({
+      hasDuplicates: matches.length > 0,
+      duplicates: matches.map((m) => ({
+        reasons: m.reasons,
+        contact: m.contact
+      }))
+    });
+  } catch (err) {
+    console.error('Duplicate check error:', err);
+    return res.status(500).json({ error: 'Failed to check duplicate contacts' });
+  }
+});
+
 // GET /api/v1/contacts/:id - Contact Details with Deterministic Narrative (IDOR Protected)
 router.get('/:id', requireAuth, async (req, res) => {
   try {
@@ -85,7 +123,10 @@ router.get('/:id', requireAuth, async (req, res) => {
     if (isFirestoreActive()) {
       const details = await firestoreService.getContactDetails(userId, req.params.id);
       if (!details) return res.status(404).json({ error: 'Contact not found' });
-      return res.json(details);
+      const memories = req.user.uid
+        ? await memoryService.listContactMemories(req.user.uid, details.contact.id, 15).catch(() => [])
+        : [];
+      return res.json({ ...details, memories });
     }
 
     const id = Number(req.params.id);
@@ -210,7 +251,29 @@ router.post('/', requireAuth, async (req, res) => {
   }
 });
 
-// PUT /api/v1/contacts/:id - Update Contact (IDOR Protected)
+// PUT & PATCH /api/v1/contacts/:id - Update Contact (IDOR Protected)
+router.patch('/:id', requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  if (!isFirestoreActive()) {
+    return res.status(400).json({ error: 'PATCH partial update requires Firestore engine' });
+  }
+  try {
+    const data = contactValues(req.body, { partial: true });
+    const names = req.body.sources !== undefined ? sourceNames(req.body) : undefined;
+    let effectiveSources = names;
+    if (effectiveSources === undefined) {
+      const details = await firestoreService.getContactDetails(userId, req.params.id);
+      if (!details) return res.status(404).json({ error: 'Contact not found' });
+      effectiveSources = (details.sources || []).map((s) => s.name);
+    }
+    const updated = await firestoreService.updateContact(userId, req.params.id, data, effectiveSources);
+    return res.json({ id: updated.id, contact: updated, message: 'Contact updated successfully' });
+  } catch (err) {
+    console.error('Patch contact error:', err);
+    return res.status(err.statusCode || 400).json({ error: err.message || 'Failed to update contact' });
+  }
+});
+
 router.put('/:id', requireAuth, async (req, res) => {
   const userId = req.user.id;
 

@@ -28,10 +28,14 @@ function compressionMiddleware(req, res, next) {
   let decided = false;
   let passthrough = false;
 
+  res.on('close', () => {
+    chunks.length = 0;
+  });
+
   const shouldBypass = () => {
     if (res.headersSent) return true;
     const status = res.statusCode;
-    if (status === 204 || status === 304 || (status >= 100 && status < 200)) return true;
+    if (status >= 400 || status === 204 || status === 304 || (status >= 100 && status < 200)) return true;
     if (res.getHeader('Content-Encoding')) return true;
     const cType = String(res.getHeader('Content-Type') || '');
     if (cType.includes('text/event-stream')) return true;
@@ -86,10 +90,10 @@ function compressionMiddleware(req, res, next) {
     }
 
     zlib.gzip(bodyBuf, { level: 6 }, (err, compressed) => {
+      chunks.length = 0;
       if (err || compressed.length >= bodyBuf.length) {
         return origEnd(bodyBuf, cb);
       }
-      res.removeHeader('Content-Length');
       res.setHeader('Content-Encoding', 'gzip');
       res.setHeader('Vary', 'Accept-Encoding');
       res.setHeader('Content-Length', String(compressed.length));

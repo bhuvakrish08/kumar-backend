@@ -26,15 +26,6 @@ const ALLOWED_MIME_EXTENSIONS = {
   'application/pdf': ['.pdf']
 };
 
-const EXTENSION_MIME_MAP = {
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.png': 'image/png',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.pdf': 'application/pdf'
-};
-
 function sanitizeSegment(segment, fallback = 'item') {
   const cleaned = String(segment || '')
     .trim()
@@ -197,14 +188,18 @@ async function getOwnedFileHandle(storagePath, userId) {
 
   const bucket = getStorageBucket();
   const file = bucket.file(normalized);
-  const [exists] = await file.exists();
-  if (!exists) {
-    const err = new Error('File not found.');
-    err.statusCode = 404;
+  let metadata;
+  try {
+    [metadata] = await file.getMetadata();
+  } catch (err) {
+    if (err?.code === 404 || err?.statusCode === 404 || /not found|no such object/i.test(String(err?.message || ''))) {
+      const notFound = new Error('File not found.');
+      notFound.statusCode = 404;
+      throw notFound;
+    }
     throw err;
   }
 
-  const [metadata] = await file.getMetadata();
   if (metadata?.metadata?.ownerUserId && String(metadata.metadata.ownerUserId) !== String(userId)) {
     const err = new Error('Forbidden: File owner mismatch.');
     err.statusCode = 403;
@@ -248,7 +243,6 @@ async function streamOwnedFile(storagePath, userId, res) {
 module.exports = {
   MAX_UPLOAD_BYTES,
   ALLOWED_MIME_EXTENSIONS,
-  EXTENSION_MIME_MAP,
   validateFile,
   buildStoragePath,
   uploadBuffer,

@@ -1,9 +1,11 @@
-const mysql = require('mysql2/promise');
-
+let mysql = null;
 let pool;
 
 function getPool() {
   if (!pool) {
+    if (!mysql) {
+      mysql = require('mysql2/promise');
+    }
     const config = {
       host: process.env.DB_HOST || 'localhost',
       port: Number(process.env.DB_PORT || 3306),

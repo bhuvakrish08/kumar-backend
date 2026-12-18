@@ -12,15 +12,8 @@ const {
   retrieveGeneralSearch
 } = require('../lib/askRetrievalServices');
 const { isFirestoreActive } = require('../src/services/dbEngine');
-const { listAllContacts, listContacts } = require('../src/services/firestore/firestoreService');
-const {
-  retrieveContactDetailsFirestore,
-  retrieveCommitmentsFirestore,
-  retrieveRelationshipsFirestore,
-  retrieveOrganizationContextFirestore,
-  retrieveTopicContextFirestore,
-  retrieveGeneralSearchFirestore
-} = require('../src/services/firestore/firestoreAskService');
+const { listAllContacts } = require('../src/services/firestore/firestoreService');
+const { dispatchAskRetrievalFirestore } = require('../src/services/firestore/firestoreAskService');
 
 /**
  * POST /api/v1/ask-dossier
@@ -59,34 +52,7 @@ router.post('/', requireAuth, async (req, res) => {
 
     const askOptions = { preloadedContacts: contactRows };
     if (useFirestore) {
-      switch (askIntent.intent) {
-        case 'CONTACT_DETAIL':
-          retrievalResult = await retrieveContactDetailsFirestore(userId, askIntent, q, askOptions);
-          break;
-        case 'COMMITMENT_SEARCH':
-          retrievalResult = await retrieveCommitmentsFirestore(userId, askIntent, q, askOptions);
-          break;
-        case 'RELATIONSHIP_LOOKUP':
-          retrievalResult = await retrieveRelationshipsFirestore(userId, askIntent, q, askOptions);
-          break;
-        case 'ORGANIZATION_LOOKUP':
-          retrievalResult = await retrieveOrganizationContextFirestore(userId, askIntent, q, askOptions);
-          break;
-        case 'TOPIC_SEARCH':
-          retrievalResult = await retrieveTopicContextFirestore(userId, askIntent, q, askOptions);
-          break;
-        case 'GENERAL_PERSON_SEARCH':
-        default:
-          retrievalResult = await retrieveGeneralSearchFirestore(userId, askIntent, q, askOptions);
-          break;
-      }
-
-      if (!retrievalResult || !retrievalResult.answer || (retrievalResult.primary_contact === null && (!retrievalResult.commitments || retrievalResult.commitments.length === 0))) {
-        const fallbackResult = await retrieveGeneralSearchFirestore(userId, askIntent, q, askOptions);
-        if (fallbackResult && fallbackResult.primary_contact) {
-          retrievalResult = fallbackResult;
-        }
-      }
+      retrievalResult = await dispatchAskRetrievalFirestore(userId, askIntent, q, askOptions);
     } else {
       switch (askIntent.intent) {
         case 'CONTACT_DETAIL':

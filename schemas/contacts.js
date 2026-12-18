@@ -10,11 +10,7 @@
  * only for historical MySQL migration cleanup on delete/reset; active runtime reads/writes flat fields.
  */
 
-const SCHEMA_META = {
-  _isSchemaSample: true,
-  _schemaSystem: 'dossier-firebase-init',
-  _schemaVersion: '1.1'
-};
+const { SCHEMA_META } = require('./schemaMeta');
 
 module.exports = {
   collection: 'contacts',

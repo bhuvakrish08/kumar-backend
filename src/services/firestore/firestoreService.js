@@ -12,37 +12,7 @@
 const { FieldPath } = require('firebase-admin/firestore');
 const { admin, getDb } = require('../../../config/firebase');
 const { buildNarrative } = require('../../../lib/narrative');
-
-function parseIsoSafe(val, fieldName = 'date') {
-  if (val === undefined || val === null || val === '') return null;
-  if (typeof val.toDate === 'function') {
-    return val.toDate().toISOString();
-  }
-  const d = val instanceof Date ? val : new Date(String(val).trim());
-  if (isNaN(d.getTime())) {
-    const err = new Error(`Invalid date value for ${fieldName}`);
-    err.statusCode = 400;
-    throw err;
-  }
-  return d.toISOString();
-}
-
-function parseTimeOrMax(val) {
-  if (!val) return Number.MAX_SAFE_INTEGER;
-  const t = new Date(val).getTime();
-  return isNaN(t) ? Number.MAX_SAFE_INTEGER : t;
-}
-
-function toIsoIfTimestamp(val) {
-  if (!val) return val;
-  if (typeof val.toDate === 'function') {
-    return val.toDate().toISOString();
-  }
-  if (val instanceof Date) {
-    return val.toISOString();
-  }
-  return val;
-}
+const { parseIsoSafe, parseTimeOrMax, toIsoIfTimestamp } = require('../../../lib/sharedHelpers');
 
 function isSchemaSampleDoc(docOrSnap) {
   if (!docOrSnap) return false;
@@ -374,7 +344,7 @@ async function getUserByEmail(email) {
   return pickValid(byEmailLower) || pickValid(byEmail);
 }
 
-async function createUser({ username, name, full_name, email, mobile_no, password_hash, firebase_uid = null, phone_region = null, is_demo_account = false }) {
+async function createUser({ username, name, full_name, email, mobile_no, password_hash, firebase_uid = null, phone_region = null, timezone = 'UTC', is_demo_account = false }) {
   const db = getDb();
   const cleanUsername = String(username || '').trim();
   const lowerUsername = cleanUsername.toLowerCase();
@@ -423,6 +393,7 @@ async function createUser({ username, name, full_name, email, mobile_no, passwor
       password_hash: password_hash || null,
       firebase_uid: firebase_uid || null,
       phone_region: phone_region || null,
+      timezone: timezone || 'UTC',
       is_demo_account: Boolean(is_demo_account),
       role: is_demo_account ? 'demo' : 'owner',
       permissions: [],
@@ -480,7 +451,7 @@ async function updateUserFields(userId, fields) {
   } catch {
     // Optional cache invalidation
   }
-  return { id: snap.data().id !== undefined ? snap.data().id : snap.id, ...updateData };
+  return { ...serializeDoc(snap), ...updateData };
 }
 
 /**
@@ -696,19 +667,18 @@ async function renameSource(userId, sourceId, newName) {
   const oldName = srcSnap.data().name;
   await srcRef.update({ name: trimmedName, name_lower: lower });
 
-  // Build authoritative sourceId -> name map for owner so legacy unsorted arrays realign cleanly
-  const ownerSourcesSnap = await db.collection('sources').where('owner_user_id', '==', uid).get();
+  // Build authoritative sourceId -> name map & fetch referencing contacts concurrently
+  const [ownerSourcesSnap, contactsSnap] = await Promise.all([
+    db.collection('sources').where('owner_user_id', '==', uid).get(),
+    db.collection('contacts')
+      .where('owner_user_id', '==', uid)
+      .where('source_ids', 'array-contains', String(sourceId))
+      .get()
+  ]);
   const sourceNameById = new Map();
   ownerSourcesSnap.docs.forEach((d) => {
     sourceNameById.set(String(d.id), d.id === String(sourceId) ? trimmedName : d.data().name);
   });
-
-  // Propagate renamed source tag to denormalized contacts (chunked <=450 ops)
-  const contactsSnap = await db
-    .collection('contacts')
-    .where('owner_user_id', '==', uid)
-    .where('source_ids', 'array-contains', String(sourceId))
-    .get();
 
   if (!contactsSnap.empty) {
     const ops = contactsSnap.docs.map((docSnap) => (batch) => {
@@ -745,19 +715,19 @@ async function deleteSource(userId, sourceId) {
     throw err;
   }
 
-  const ownerSourcesSnap = await db.collection('sources').where('owner_user_id', '==', uid).get();
+  const [ownerSourcesSnap, contactsSnap] = await Promise.all([
+    db.collection('sources').where('owner_user_id', '==', uid).get(),
+    db.collection('contacts')
+      .where('owner_user_id', '==', uid)
+      .where('source_ids', 'array-contains', String(sourceId))
+      .get()
+  ]);
   const sourceNameById = new Map();
   ownerSourcesSnap.docs.forEach((d) => {
     if (String(d.id) !== String(sourceId)) {
       sourceNameById.set(String(d.id), d.data().name);
     }
   });
-
-  const contactsSnap = await db
-    .collection('contacts')
-    .where('owner_user_id', '==', uid)
-    .where('source_ids', 'array-contains', String(sourceId))
-    .get();
 
   const ops = contactsSnap.docs.map((docSnap) => (batch) => {
     const data = docSnap.data();
@@ -788,22 +758,21 @@ async function deleteSource(userId, sourceId) {
 async function resolveSourceDocsForUser(db, uid, names = [], tx = null) {
   const uniqueNames = dedupeSourceNames(names);
   if (uniqueNames.length === 0) return [];
-  const results = [];
-  for (const cleanName of uniqueNames) {
-    const lower = cleanName.toLowerCase();
-    const q = db
-      .collection('sources')
-      .where('owner_user_id', '==', uid)
-      .where('name_lower', '==', lower)
-      .limit(1);
-    const snap = tx ? await tx.get(q) : await q.get();
-    if (!snap.empty) {
-      results.push({ ref: snap.docs[0].ref, data: snap.docs[0].data(), isNew: false });
-    } else {
-      results.push({ name: cleanName, name_lower: lower, isNew: true });
-    }
-  }
-  return results;
+  return Promise.all(
+    uniqueNames.map(async (cleanName) => {
+      const lower = cleanName.toLowerCase();
+      const q = db
+        .collection('sources')
+        .where('owner_user_id', '==', uid)
+        .where('name_lower', '==', lower)
+        .limit(1);
+      const snap = tx ? await tx.get(q) : await q.get();
+      if (!snap.empty) {
+        return { ref: snap.docs[0].ref, data: snap.docs[0].data(), isNew: false };
+      }
+      return { name: cleanName, name_lower: lower, isNew: true };
+    })
+  );
 }
 
 // =========================================================================
@@ -1106,10 +1075,11 @@ async function createContact(userId, data, sourceNames = []) {
       }
     }
 
-    const resolvedSources = await resolveSourceDocsForUser(db, uid, cleanSourceNames, tx);
+    const [resolvedSources, counterState] = await Promise.all([
+      resolveSourceDocsForUser(db, uid, cleanSourceNames, tx),
+      readCounterState(db, tx)
+    ]);
     const newSourceCount = resolvedSources.filter((s) => s.isNew).length;
-
-    const counterState = await readCounterState(db, tx);
     const contactId = allocateOneCounterId(counterState, 'contacts');
     const newSourceIds = allocateFromCounterState(counterState, 'sources', newSourceCount);
 
@@ -1143,10 +1113,24 @@ async function createContact(userId, data, sourceNames = []) {
 
     const { sourceIds, sourceNamesArray, sourceNamesCsv } = buildAlignedSourceFields(sourcePairs);
 
+    const initialEmploymentHistory = Array.isArray(data.employment_history)
+      ? data.employment_history
+      : (data.company_name || data.job_title)
+        ? [{
+            company_name: data.company_name || null,
+            job_title: data.job_title || null,
+            start_date: now,
+            end_date: null,
+            current: true,
+            updated_at: now
+          }]
+        : [];
+
     const docData = {
       ...data,
       first_name: data.first_name !== undefined && data.first_name !== null ? String(data.first_name) : '',
       last_name: data.last_name !== undefined ? data.last_name : null,
+      employment_history: initialEmploymentHistory,
       id: contactId,
       introduced_by_contact_id: introducerId,
       introduced_by_name: introducerName,
@@ -1212,17 +1196,14 @@ async function updateContact(userId, contactId, data, sourceNames = []) {
     }
 
     const oldSourceIds = Array.isArray(existing.source_ids) ? existing.source_ids.map(String) : [];
-    const resolvedSources = await resolveSourceDocsForUser(db, uid, cleanSourceNames, tx);
+    const [resolvedSources, oldSourceSnaps, counterState] = await Promise.all([
+      resolveSourceDocsForUser(db, uid, cleanSourceNames, tx),
+      Promise.all(oldSourceIds.map((oldId) => tx.get(db.collection('sources').doc(oldId)))),
+      readCounterState(db, tx)
+    ]);
     const keptExistingIds = new Set(resolvedSources.filter((s) => !s.isNew).map((s) => String(s.ref.id)));
-    const oldIdsToDecrement = oldSourceIds.filter((oldId) => !keptExistingIds.has(oldId));
-
-    // Verify existing old source docs exist before decrementing (prevents NOT_FOUND abort)
-    const oldSourceSnaps = await Promise.all(
-      oldIdsToDecrement.map((oldId) => tx.get(db.collection('sources').doc(oldId)))
-    );
-
+    const keptOldSourceSnaps = oldSourceSnaps.filter((sSnap) => !keptExistingIds.has(String(sSnap.id)));
     const newSourceCount = resolvedSources.filter((s) => s.isNew).length;
-    const counterState = await readCounterState(db, tx);
     const newSourceIds = allocateFromCounterState(counterState, 'sources', newSourceCount);
 
     // WRITE PHASE
@@ -1256,7 +1237,7 @@ async function updateContact(userId, contactId, data, sourceNames = []) {
       }
     }
 
-    oldSourceSnaps.forEach((oldSnap) => {
+    keptOldSourceSnaps.forEach((oldSnap) => {
       if (oldSnap.exists && String(oldSnap.data().owner_user_id) === uid) {
         tx.update(oldSnap.ref, {
           contact_count: admin.firestore.FieldValue.increment(-1)
@@ -1266,11 +1247,44 @@ async function updateContact(userId, contactId, data, sourceNames = []) {
 
     const { sourceIds, sourceNamesArray, sourceNamesCsv } = buildAlignedSourceFields(sourcePairs);
 
+    const prevCompany = existing.company_name || null;
+    const prevTitle = existing.job_title || null;
+    const nextCompany = data.company_name !== undefined ? (data.company_name || null) : prevCompany;
+    const nextTitle = data.job_title !== undefined ? (data.job_title || null) : prevTitle;
+    const employmentChanged = (nextCompany !== prevCompany) || (nextTitle !== prevTitle);
+
+    let employmentHistory = Array.isArray(existing.employment_history) ? existing.employment_history.map((h) => ({ ...h })) : [];
+    if (employmentHistory.length === 0 && (prevCompany || prevTitle)) {
+      employmentHistory.push({
+        company_name: prevCompany,
+        job_title: prevTitle,
+        start_date: existing.created_at || now,
+        end_date: employmentChanged ? now : null,
+        current: !employmentChanged,
+        updated_at: existing.updated_at || now
+      });
+    } else if (employmentChanged) {
+      employmentHistory = employmentHistory.map((h) => (
+        h.current ? { ...h, current: false, end_date: h.end_date || now } : h
+      ));
+    }
+    if (employmentChanged && (nextCompany || nextTitle)) {
+      employmentHistory.push({
+        company_name: nextCompany,
+        job_title: nextTitle,
+        start_date: now,
+        end_date: null,
+        current: true,
+        updated_at: now
+      });
+    }
+
     const updatedDoc = {
       ...existing,
       ...data,
       first_name: (data.first_name !== undefined ? data.first_name : existing.first_name) ?? '',
       last_name: data.last_name !== undefined ? data.last_name : (existing.last_name ?? null),
+      employment_history: employmentHistory,
       id: existing.id || cid,
       introduced_by_contact_id: introducerId,
       introduced_by_name: introducerName,
@@ -1284,6 +1298,22 @@ async function updateContact(userId, contactId, data, sourceNames = []) {
     updatedDoc.search_tokens = buildContactSearchTokens(updatedDoc);
 
     tx.set(contactRef, updatedDoc);
+    if (employmentChanged && (prevCompany || prevTitle)) {
+      const histId = `hist_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      tx.set(contactRef.collection('history').doc(histId), {
+        id: histId,
+        owner_user_id: uid,
+        contact_id: updatedDoc.id,
+        fact_type: 'employment',
+        previous_company: prevCompany,
+        previous_title: prevTitle,
+        new_company: nextCompany,
+        new_title: nextTitle,
+        is_current: false,
+        recorded_at: now,
+        created_at: now
+      });
+    }
     const { search_tokens, ...cleanContact } = updatedDoc;
     return { cleanContact, existing, updatedDoc };
   });
@@ -1320,16 +1350,6 @@ async function deleteContact(userId, contactId) {
     db.collection('commitments').where('owner_user_id', '==', uid).where('contact_id', '==', contactIdVal).get(),
     db.collection('contacts').where('owner_user_id', '==', uid).where('introduced_by_contact_id', '==', contactIdVal).get(),
     db.collectionGroup('relationships').where('owner_user_id', '==', uid).where('related_contact_id', '==', contactIdVal).get()
-  ]);
-
-  // Delete all subcollections (active + legacy migrated child subcollections) in chunks <=450
-  await Promise.all([
-    deleteQueryInBatches(db, contactRef.collection('interactions')),
-    deleteQueryInBatches(db, contactRef.collection('relationships')),
-    deleteQueryInBatches(db, contactRef.collection('history')),
-    deleteQueryInBatches(db, contactRef.collection('contact_phones')),
-    deleteQueryInBatches(db, contactRef.collection('contact_emails')),
-    deleteQueryInBatches(db, contactRef.collection('contact_addresses'))
   ]);
 
   const ops = [];
@@ -1380,8 +1400,17 @@ async function deleteContact(userId, contactId) {
     );
   });
 
+  // Nullify references & delete subcollections concurrently after reads
   ops.push((batch) => batch.delete(contactRef));
-  await commitOpsInBatches(db, ops, 450);
+  await Promise.all([
+    deleteQueryInBatches(db, contactRef.collection('interactions')),
+    deleteQueryInBatches(db, contactRef.collection('relationships')),
+    deleteQueryInBatches(db, contactRef.collection('history')),
+    deleteQueryInBatches(db, contactRef.collection('contact_phones')),
+    deleteQueryInBatches(db, contactRef.collection('contact_emails')),
+    deleteQueryInBatches(db, contactRef.collection('contact_addresses')),
+    commitOpsInBatches(db, ops, 450)
+  ]);
 }
 
 // =========================================================================
@@ -1683,7 +1712,7 @@ async function deleteRelationship(userId, relationshipId) {
 // COMMITMENTS (TO-DOS & FOLLOW-UPS)
 // =========================================================================
 
-async function listCommitments(userId, { contact_id = null, status = null } = {}) {
+async function listCommitments(userId, { contact_id = null, status = null, limit = null } = {}) {
   const db = getDb();
   const uid = normalizeOwnerId(userId);
   if (!uid || uid === '_schema') return [];
@@ -1692,6 +1721,9 @@ async function listCommitments(userId, { contact_id = null, status = null } = {}
   let query = db.collection('commitments').where('owner_user_id', '==', uid);
   if (normalizedStatus) {
     query = query.where('status', '==', normalizedStatus);
+  }
+  if (limit && Number(limit) > 0 && !contact_id) {
+    query = query.limit(Number(limit));
   }
 
   const snap = await query.get();
@@ -1718,9 +1750,70 @@ async function listCommitments(userId, { contact_id = null, status = null } = {}
   }));
 }
 
-async function createCommitment(userId, { contact_id, type, title, details, due_time }) {
+async function checkDuplicateContacts(userId, { first_name, last_name, primary_email, mobile_phone, primary_phone, company_name, preloadedContacts = null } = {}) {
+  const contacts = Array.isArray(preloadedContacts) ? preloadedContacts : await listAllContacts(userId);
+  const fullTarget = [first_name, last_name].filter(Boolean).join(' ').trim().toLowerCase();
+  const fnTarget = String(first_name || '').trim().toLowerCase();
+  const emailTarget = String(primary_email || '').trim().toLowerCase();
+  const phoneDigits = String(mobile_phone || primary_phone || '').replace(/\D/g, '').slice(-10);
+  const companyTarget = String(company_name || '').trim().toLowerCase();
+
+  const matches = [];
+  for (const c of contacts) {
+    const reasons = [];
+    const cEmail = String(c.primary_email || '').trim().toLowerCase();
+    const cPhone1 = String(c.mobile_phone || '').replace(/\D/g, '').slice(-10);
+    const cPhone2 = String(c.primary_phone || '').replace(/\D/g, '').slice(-10);
+    const cFull = [c.first_name, c.last_name].filter(Boolean).join(' ').trim().toLowerCase();
+    const cFirst = String(c.first_name || '').trim().toLowerCase();
+    const cComp = String(c.company_name || '').trim().toLowerCase();
+
+    if (emailTarget && cEmail && emailTarget === cEmail) reasons.push('email_match');
+    if (phoneDigits.length >= 7 && (phoneDigits === cPhone1 || phoneDigits === cPhone2)) reasons.push('phone_match');
+    if (fullTarget && cFull && fullTarget === cFull) {
+      reasons.push(companyTarget && cComp && companyTarget === cComp ? 'exact_name_and_company' : 'exact_name');
+    } else if (fnTarget && cFirst && fnTarget === cFirst && !last_name) {
+      reasons.push('first_name_match');
+    }
+
+    if (reasons.length > 0) {
+      matches.push({ contact: c, reasons });
+    }
+  }
+  return matches;
+}
+
+async function createCommitment(
+  userId,
+  {
+    contact_id,
+    type,
+    title,
+    details,
+    description = null,
+    priority = 'MEDIUM',
+    due_date = null,
+    due_time = null,
+    status = 'OPEN',
+    source_conversation_id = null,
+    source_message_id = null,
+    idempotency_key = null
+  }
+) {
   const db = getDb();
   const uid = normalizeOwnerId(userId);
+
+  if (idempotency_key) {
+    const existingSnap = await db
+      .collection('commitments')
+      .where('owner_user_id', '==', uid)
+      .where('idempotency_key', '==', String(idempotency_key))
+      .limit(1)
+      .get();
+    if (!existingSnap.empty) {
+      return serializeDoc(existingSnap.docs[0]);
+    }
+  }
 
   let contactSnapshot = null;
   let resolvedContactId = null;
@@ -1743,7 +1836,15 @@ async function createCommitment(userId, { contact_id, type, title, details, due_
     };
   }
 
-  const dueIso = parseIsoSafe(due_time, 'due_time');
+  const normalizedPriority = ['LOW', 'MEDIUM', 'HIGH'].includes(String(priority || '').toUpperCase())
+    ? String(priority).toUpperCase()
+    : 'MEDIUM';
+  const normalizedStatus = ['OPEN', 'PENDING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(String(status || '').toUpperCase())
+    ? String(status).toUpperCase()
+    : 'OPEN';
+
+  const dueIso = parseIsoSafe(due_time || due_date, 'due_time');
+  const dueDateOnly = due_date ? String(due_date).slice(0, 10) : (dueIso ? dueIso.slice(0, 10) : null);
   const cmId = await nextCounterId(db, 'commitments');
   const now = new Date().toISOString();
   const docData = {
@@ -1753,11 +1854,18 @@ async function createCommitment(userId, { contact_id, type, title, details, due_
     interaction_id: null,
     type: type || 'follow_up',
     title: title.trim(),
-    details: details || null,
+    details: details || description || null,
+    description: description || details || null,
+    priority: normalizedPriority,
+    due_date: dueDateOnly,
     due_time: dueIso,
-    status: 'OPEN',
+    status: normalizedStatus,
+    source_conversation_id: source_conversation_id ? String(source_conversation_id) : null,
+    source_message_id: source_message_id ? String(source_message_id) : null,
+    idempotency_key: idempotency_key ? String(idempotency_key) : null,
     source_input_event_id: null,
-    completion_time: null,
+    completion_time: normalizedStatus === 'COMPLETED' ? now : null,
+    completed_at: normalizedStatus === 'COMPLETED' ? now : null,
     first_name: contactSnapshot?.first_name || null,
     last_name: contactSnapshot?.last_name || null,
     company_name: contactSnapshot?.company_name || null,
@@ -1770,7 +1878,7 @@ async function createCommitment(userId, { contact_id, type, title, details, due_
   return docData;
 }
 
-async function updateCommitment(userId, commitmentId, { status, title, details, due_time, contact_id }) {
+async function updateCommitment(userId, commitmentId, { status, title, details, description, priority, due_date, due_time, contact_id }) {
   const db = getDb();
   const uid = normalizeOwnerId(userId);
   const cmRef = db.collection('commitments').doc(String(commitmentId));
@@ -1782,18 +1890,26 @@ async function updateCommitment(userId, commitmentId, { status, title, details, 
     throw err;
   }
 
-  const existing = snap.data();
   const updateFields = { updated_at: new Date().toISOString() };
 
   if (status !== undefined) {
     const normalizedStatus = String(status).toUpperCase();
-    if (!['OPEN', 'COMPLETED', 'CANCELLED'].includes(normalizedStatus)) {
-      const err = new Error('Invalid status. Must be OPEN, COMPLETED, or CANCELLED');
+    if (!['OPEN', 'PENDING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED'].includes(normalizedStatus)) {
+      const err = new Error('Invalid status. Must be OPEN, PENDING, IN_PROGRESS, COMPLETED, or CANCELLED');
       err.statusCode = 400;
       throw err;
     }
     updateFields.status = normalizedStatus;
-    updateFields.completion_time = normalizedStatus === 'COMPLETED' ? new Date().toISOString() : null;
+    const doneTs = normalizedStatus === 'COMPLETED' ? new Date().toISOString() : null;
+    updateFields.completion_time = doneTs;
+    updateFields.completed_at = doneTs;
+  }
+
+  if (priority !== undefined) {
+    const normPrio = String(priority || '').toUpperCase();
+    if (['LOW', 'MEDIUM', 'HIGH'].includes(normPrio)) {
+      updateFields.priority = normPrio;
+    }
   }
 
   if (title !== undefined && title !== null) {
@@ -1805,16 +1921,21 @@ async function updateCommitment(userId, commitmentId, { status, title, details, 
     updateFields.title = String(title).trim();
   }
 
-  if (details !== undefined) {
-    updateFields.details = details ? String(details).trim() : null;
+  if (details !== undefined || description !== undefined) {
+    const val = description !== undefined ? description : details;
+    updateFields.details = val ? String(val).trim() : null;
+    updateFields.description = val ? String(val).trim() : null;
   }
 
-  if (due_time !== undefined) {
-    if (due_time) {
-      const d = new Date(due_time);
+  if (due_time !== undefined || due_date !== undefined) {
+    const targetDue = due_time !== undefined ? due_time : due_date;
+    if (targetDue) {
+      const d = new Date(targetDue);
       updateFields.due_time = !isNaN(d.getTime()) ? d.toISOString() : null;
+      updateFields.due_date = due_date ? String(due_date).slice(0, 10) : (updateFields.due_time ? updateFields.due_time.slice(0, 10) : null);
     } else {
       updateFields.due_time = null;
+      updateFields.due_date = null;
     }
   }
 
@@ -1932,6 +2053,7 @@ module.exports = {
   createContact,
   updateContact,
   deleteContact,
+  checkDuplicateContacts,
   listInteractions,
   addInteraction,
   updateInteraction,

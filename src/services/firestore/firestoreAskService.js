@@ -8,11 +8,7 @@
  */
 
 const { listAllContacts, listCommitments } = require('./firestoreService');
-
-function formatContactName(c) {
-  if (!c) return '';
-  return [c.first_name, c.last_name].filter(Boolean).join(' ').trim();
-}
+const { formatContactName } = require('../../../lib/sharedHelpers');
 
 function includesIgnoreCase(haystack, needle) {
   if (!haystack || !needle) return false;
@@ -397,11 +393,38 @@ async function retrieveGeneralSearchFirestore(userId, askIntent, rawQuery, optio
   };
 }
 
+async function dispatchAskRetrievalFirestore(userId, askIntent, queryText, options = {}) {
+  const handlers = {
+    CONTACT_DETAIL: retrieveContactDetailsFirestore,
+    COMMITMENT_SEARCH: retrieveCommitmentsFirestore,
+    RELATIONSHIP_LOOKUP: retrieveRelationshipsFirestore,
+    ORGANIZATION_LOOKUP: retrieveOrganizationContextFirestore,
+    TOPIC_SEARCH: retrieveTopicContextFirestore,
+    GENERAL_PERSON_SEARCH: retrieveGeneralSearchFirestore
+  };
+  const handler = handlers[askIntent?.intent] || retrieveGeneralSearchFirestore;
+  let result = await handler(userId, askIntent, queryText, options);
+
+  const hasResult =
+    result &&
+    result.answer &&
+    (result.primary_contact !== null || (result.commitments && result.commitments.length > 0));
+
+  if (!hasResult && handler !== retrieveGeneralSearchFirestore) {
+    const fallbackResult = await retrieveGeneralSearchFirestore(userId, askIntent, queryText, options);
+    if (fallbackResult && (fallbackResult.primary_contact || fallbackResult.matched_contacts?.length > 0)) {
+      result = fallbackResult;
+    }
+  }
+  return result;
+}
+
 module.exports = {
   retrieveContactDetailsFirestore,
   retrieveCommitmentsFirestore,
   retrieveRelationshipsFirestore,
   retrieveOrganizationContextFirestore,
   retrieveTopicContextFirestore,
-  retrieveGeneralSearchFirestore
+  retrieveGeneralSearchFirestore,
+  dispatchAskRetrievalFirestore
 };

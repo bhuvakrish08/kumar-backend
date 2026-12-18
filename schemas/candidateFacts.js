@@ -3,11 +3,7 @@
  * Canonical runtime contract (ISO-8601 strings, scalar IDs).
  */
 
-const SCHEMA_META = {
-  _isSchemaSample: true,
-  _schemaSystem: 'dossier-firebase-init',
-  _schemaVersion: '1.1'
-};
+const { SCHEMA_META } = require('./schemaMeta');
 
 module.exports = {
   collection: 'candidate_facts',

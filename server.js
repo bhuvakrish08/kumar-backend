@@ -3,6 +3,10 @@ const express = require('express');
 const cors = require('cors');
 
 const authRoutes = require('./routes/authRoutes');
+const profileRoutes = require('./routes/profileRoutes');
+const aiRoutes = require('./routes/aiRoutes');
+const conversationRoutes = require('./routes/conversationRoutes');
+const taskRoutes = require('./routes/taskRoutes');
 const contactRoutes = require('./routes/contactRoutes');
 const sourceRoutes = require('./routes/sourceRoutes');
 const relationshipRoutes = require('./routes/relationshipRoutes');
@@ -99,6 +103,10 @@ app.get('/api/v1/health', healthHandler);
 
 // Versioned API Routes (/api/v1/...)
 app.use('/api/v1/auth', authRoutes);
+app.use('/api/v1/profile', profileRoutes);
+app.use('/api/v1/ai', aiRoutes);
+app.use('/api/v1/conversations', conversationRoutes);
+app.use('/api/v1/tasks', taskRoutes);
 app.use('/api/v1/contacts', contactRoutes);
 app.use('/api/v1/sources', sourceRoutes);
 app.use('/api/v1/relationships', relationshipRoutes);

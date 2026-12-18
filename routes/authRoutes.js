@@ -20,6 +20,7 @@ router.get('/me', verifyFirebaseToken, authController.me);
 router.post('/register', verifyFirebaseTokenOnly, authController.register);
 
 router.put('/profile', verifyFirebaseTokenStrict, authController.updateProfile);
+router.patch('/profile', verifyFirebaseTokenStrict, authController.updateProfile);
 router.post('/profile', verifyFirebaseTokenStrict, authController.updateProfile);
 
 router.put('/change-credentials', verifyFirebaseTokenStrict, authController.changeCredentials);

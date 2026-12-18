@@ -25,13 +25,7 @@ const {
   resolveSourceDocsForUser
 } = require('./firestoreService');
 const { analyzeTemporalTransitions } = require('../../../lib/temporalReconciliation');
-
-function parseIsoOrNull(val) {
-  if (!val) return null;
-  if (typeof val.toDate === 'function') return val.toDate().toISOString();
-  const d = val instanceof Date ? val : new Date(String(val).trim());
-  return isNaN(d.getTime()) ? null : d.toISOString();
-}
+const { parseIsoOrNull } = require('../../../lib/sharedHelpers');
 
 function safeJsonParse(raw) {
   if (raw === undefined || raw === null) return {};
@@ -215,19 +209,18 @@ async function commitTellDossierFirestore(userId, {
       existingContactObj = tcSnap.data();
     }
 
-    // Read existing current history records (if updating existing contact) BEFORE writing
-    let existingHistorySnaps = null;
-    if (existingContactObj) {
-      const hQuery = targetContactRef.collection('history').where('is_current', '==', true);
-      existingHistorySnaps = await tx.get(hQuery);
-    }
+  // Read existing history, sources, and counter state concurrently in transaction read phase
+  const rawRequestedSources = Array.isArray(accepted_items?.sources)
+    ? accepted_items.sources.map(getVal).filter(Boolean)
+    : [];
+  const requestedSources = dedupeSourceNames(rawRequestedSources);
 
-    // Read Sources BEFORE writing (deduplicated case-insensitively)
-    const rawRequestedSources = Array.isArray(accepted_items?.sources)
-      ? accepted_items.sources.map(getVal).filter(Boolean)
-      : [];
-    const requestedSources = dedupeSourceNames(rawRequestedSources);
-    const resolvedSources = await resolveSourceDocsForUser(db, uid, requestedSources, tx);
+  const [existingHistorySnaps, resolvedSources] = await Promise.all([
+    existingContactObj
+      ? tx.get(targetContactRef.collection('history').where('is_current', '==', true))
+      : Promise.resolve(null),
+    resolveSourceDocsForUser(db, uid, requestedSources, tx)
+  ]);
 
     // Prepare extracted fields before counter allocation
     const nameStr = getVal(accepted_items?.contact_info?.name) || null;
@@ -678,20 +671,17 @@ async function resetDemoDataFirestore(targetUserId = null) {
 
   const uid = String(user.id || userSnap.id);
 
-  // Delete all demo-owned records across top-level collections + subcollections
+  // Delete all demo-owned records across top-level collections + subcollections concurrently
   const contactsSnap = await db.collection('contacts').where('owner_user_id', '==', uid).get();
-  for (const cDoc of contactsSnap.docs) {
-    await Promise.all([
+  await Promise.all([
+    ...contactsSnap.docs.flatMap((cDoc) => [
       deleteQueryInBatches(db, cDoc.ref.collection('interactions')),
       deleteQueryInBatches(db, cDoc.ref.collection('relationships')),
       deleteQueryInBatches(db, cDoc.ref.collection('history')),
       deleteQueryInBatches(db, cDoc.ref.collection('contact_phones')),
       deleteQueryInBatches(db, cDoc.ref.collection('contact_emails')),
       deleteQueryInBatches(db, cDoc.ref.collection('contact_addresses'))
-    ]);
-  }
-
-  await Promise.all([
+    ]),
     deleteQueryInBatches(db, db.collection('fact_provenance').where('owner_user_id', '==', uid)),
     deleteQueryInBatches(db, db.collection('commitments').where('owner_user_id', '==', uid)),
     deleteQueryInBatches(db, db.collection('candidate_facts').where('owner_user_id', '==', uid)),
